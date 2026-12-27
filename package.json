@@ -1,0 +1,11 @@
+{
+  "name": "api-value-mapper",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Browser extension that maps UI values to the API responses and JSON paths they came from.",
+  "scripts": {
+    "demo": "node demo/server.mjs",
+    "test": "node --test test/matcher.test.mjs",
+    "test:e2e": "node test/e2e.mjs"
+  }
+}

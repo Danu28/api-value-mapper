@@ -1,0 +1,1187 @@
+/*
+ * Isolated-world content script.
+ *  - Receives JSON API captures from injected.js (MAIN world).
+ *  - Indexes response values and previews matches for the element under the pointer.
+ *  - Renders an isolated Shadow DOM hover preview and details drawer.
+ *  - Serves state/toggle messages from the popup.
+ */
+(() => {
+  "use strict";
+
+  if (window.__apiValueMapperContent) return;
+  window.__apiValueMapperContent = true;
+
+  const AVM = globalThis.AVM;
+  if (!AVM) return;
+
+  const SOURCE = "api-value-mapper";
+  const MAX_CAPTURES = 150;
+  const DRAWER_MATCH_LIMIT = 20;
+  const PALETTE = [
+    "#2563eb",
+    "#dc2626",
+    "#059669",
+    "#d97706",
+    "#7c3aed",
+    "#0891b2",
+    "#db2777",
+    "#65a30d",
+    "#ea580c",
+    "#4f46e5",
+    "#0d9488",
+    "#be123c"
+  ];
+
+  const SKIP_TAGS = new Set([
+    "SCRIPT",
+    "STYLE",
+    "NOSCRIPT",
+    "TEMPLATE",
+    "HEAD",
+    "TITLE",
+    "META",
+    "LINK",
+    "SELECT",
+    "OPTION",
+    "TEXTAREA"
+  ]);
+  const NON_TEXT_INPUT_TYPES = new Set([
+    "hidden",
+    "password",
+    "checkbox",
+    "radio",
+    "file",
+    "submit",
+    "button",
+    "image",
+    "range",
+    "color",
+    "reset"
+  ]);
+  const BLOCK_EVENTS = [
+    "mousedown",
+    "mouseup",
+    "click",
+    "dblclick",
+    "auxclick",
+    "contextmenu",
+    "submit"
+  ];
+  const MATCH_TYPE_INFO = {
+    exact: { label: "exact match", explanation: "The API value matches the page text directly." },
+    case: { label: "case-insensitive match", explanation: "The text matches after ignoring letter case." },
+    substring: { label: "partial text match", explanation: "The matched page text is only part of the API value or a longer page phrase." },
+    numeric: { label: "formatted number match", explanation: "The number matches after formatting differences are removed." }
+  };
+  const PARTIAL_TOKEN_RE = /[-+]?[$€£¥]?[0-9][0-9,]*(?:[.][0-9]+)?|[A-Za-z0-9]+(?:['’][A-Za-z0-9]+)*/g;
+
+  // ---------------------------------------------------------------------------
+  // Capture storage
+  // ---------------------------------------------------------------------------
+
+  /** @type {Array<any>} */
+  const captures = [];
+  let captureSeq = 0;
+  let searchIndex = null;
+  let searchDirty = true;
+  let elementMatchCache = new WeakMap();
+
+  function notifyBadge() {
+    try {
+      const result = chrome.runtime.sendMessage({ type: "avm:badge", count: captures.length });
+      if (result && typeof result.catch === "function") result.catch(() => {});
+    } catch {
+      /* extension context may be invalidated after an update */
+    }
+  }
+
+  function ingestCapture(raw) {
+    if (!raw || typeof raw !== "object") return;
+    const url = typeof raw.url === "string" ? raw.url : "";
+    if (!/^https?:/i.test(url)) return;
+    const responseText = typeof raw.responseText === "string" ? raw.responseText : "";
+    if (!responseText) return;
+
+    let json;
+    try {
+      json = JSON.parse(responseText);
+    } catch {
+      return;
+    }
+    if (json === null || typeof json !== "object") return;
+
+    const capture = {
+      id: "c" + ++captureSeq,
+      method: String(raw.method || "GET").toUpperCase(),
+      url,
+      status: Number(raw.status) || 0,
+      statusText: typeof raw.statusText === "string" ? raw.statusText : "",
+      time: Number(raw.time) || Date.now(),
+      durationMs: Number.isFinite(raw.durationMs) ? Math.round(raw.durationMs) : null,
+      operationName: typeof raw.operationName === "string" && raw.operationName ? raw.operationName : null,
+      requestBody: typeof raw.requestBody === "string" ? raw.requestBody : null,
+      json,
+      index: null
+    };
+    capture.index = AVM.buildIndex(json);
+
+    captures.push(capture);
+    while (captures.length > MAX_CAPTURES) captures.shift();
+
+    searchDirty = true;
+    elementMatchCache = new WeakMap();
+    notifyBadge();
+    if (inspectOn) clearPendingHover();
+  }
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window) return;
+    const data = event.data;
+    if (!data || data.source !== SOURCE || data.kind !== "capture") return;
+    ingestCapture(data.capture);
+  });
+
+  function getSearchIndex() {
+    if (searchDirty || !searchIndex) {
+      searchIndex = AVM.createSearchIndex(captures);
+      searchDirty = false;
+    }
+    return searchIndex;
+  }
+
+  // ---------------------------------------------------------------------------
+  // State + UI references
+  // ---------------------------------------------------------------------------
+
+  let inspectOn = false;
+  let host = null;
+  let shadow = null;
+  let ui = null;
+  let hoverRaf = 0;
+  let pendingPointer = null;
+  let lifecycle = [];
+
+  // ---------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------
+
+  function h(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function truncate(text, length) {
+    const value = String(text == null ? "" : text);
+    return value.length > length ? value.slice(0, length - 1) + "…" : value;
+  }
+
+  function formatClock(time) {
+    try {
+      return new Date(time).toLocaleTimeString([], { hour12: false });
+    } catch {
+      return "";
+    }
+  }
+
+  function displayUrl(url) {
+    try {
+      const parsed = new URL(url);
+      return parsed.pathname + parsed.search;
+    } catch {
+      return url;
+    }
+  }
+
+  function colorForCapture(captureId) {
+    const num = parseInt(String(captureId).replace(/^c/, ""), 10);
+    return PALETTE[(Number.isFinite(num) ? num : 0) % PALETTE.length];
+  }
+
+
+  function formatValueDisplay(match) {
+    if (match.valueType === "number") return String(match.value);
+    return '"' + truncate(String(match.value), 120) + '"';
+  }
+
+  function isBetterMatch(a, b) {
+    if (!b) return true;
+    if (a.score !== b.score) return a.score > b.score;
+    if (a.tier !== b.tier) return a.tier < b.tier;
+    const aLen = String(a.value).length;
+    const bLen = String(b.value).length;
+    if (aLen !== bLen) return aLen > bLen;
+    if (a.matchedText.length !== b.matchedText.length) {
+      return a.matchedText.length > b.matchedText.length;
+    }
+    return (a.time || 0) > (b.time || 0);
+  }
+
+  function isVisibleElement(el) {
+    if (!el || !el.isConnected) return false;
+    try {
+      if (typeof el.checkVisibility === "function") {
+        if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+      }
+    } catch {
+      /* ignore */
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Shadow DOM UI
+  // ---------------------------------------------------------------------------
+
+  const STYLE = `
+:host {
+  --bg: #ffffff;
+  --fg: #0f172a;
+  --muted: #64748b;
+  --border: #e2e8f0;
+  --surface: #f8fafc;
+  --accent: #2563eb;
+  --ok: #059669;
+  --err: #dc2626;
+  --shadow: 0 16px 40px rgba(15, 23, 42, 0.2), 0 2px 6px rgba(15, 23, 42, 0.08);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :host {
+    --bg: #0b1220;
+    --fg: #e2e8f0;
+    --muted: #94a3b8;
+    --border: #1e293b;
+    --surface: #111b2e;
+    --accent: #60a5fa;
+    --ok: #34d399;
+    --err: #f87171;
+    --shadow: 0 20px 50px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.35);
+  }
+}
+[hidden] { display: none !important; }
+.layer, .banner, .drawer, .tooltip {
+  font-family: var(--sans);
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--fg);
+  text-align: left;
+  -webkit-font-smoothing: antialiased;
+}
+button { font: inherit; color: inherit; cursor: pointer; }
+code, pre { font-family: var(--mono); }
+.layer { position: fixed; inset: 0; pointer-events: none; z-index: 0; }
+.hoverbox {
+  position: fixed; top: 0; left: 0; display: none;
+  border: 2px solid var(--c, var(--accent)); border-radius: 4px;
+  background: transparent; pointer-events: none;
+}
+.hoverbox.marked { background: color-mix(in srgb, var(--c) 10%, transparent); }
+.tooltip {
+  position: fixed; top: 0; left: 0; display: none;
+  max-width: 340px; min-width: 210px; padding: 8px 10px;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+  box-shadow: var(--shadow); pointer-events: none;
+}
+.tt-head { display: flex; align-items: center; gap: 6px; }
+.dot { width: 8px; height: 8px; border-radius: 999px; background: var(--c); flex: none; }
+.tt-method, .method {
+  font: 700 10px/1.5 var(--mono); padding: 0 5px; border-radius: 4px;
+  background: var(--surface); border: 1px solid var(--border);
+  color: var(--muted); letter-spacing: .02em; flex: none;
+}
+.method-get { color: #2563eb; }
+.method-post { color: #059669; }
+.method-put, .method-patch { color: #b45309; }
+.method-delete { color: #dc2626; }
+.tt-url {
+  flex: 1; min-width: 0; font: 12px/1.4 var(--mono); color: var(--fg);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.tt-status { font: 700 11px/1.5 var(--mono); flex: none; }
+.tt-status.ok, .m-status.ok { color: var(--ok); }
+.tt-status.err, .m-status.err { color: var(--err); }
+.tt-path {
+  display: block; margin-top: 6px; font: 11px/1.45 var(--mono);
+  color: var(--accent); word-break: break-all;
+}
+.tt-value {
+  margin-top: 2px; font: 12px/1.45 var(--mono); color: var(--fg);
+  word-break: break-all;
+}
+.tt-matched-text { margin-top: 4px; color: var(--fg); font-size: 11px; word-break: break-word; }
+.tt-match { margin-top: 5px; color: var(--accent); font-size: 11px; word-break: break-word; }
+.tt-score { margin-top: 4px; color: var(--muted); font: 600 10px/1.4 var(--mono); }
+.tt-hint { margin-top: 5px; font-size: 11px; color: var(--muted); }
+.banner {
+  position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 6px 5px 12px; background: var(--bg);
+  border: 1px solid var(--border); border-radius: 999px;
+  box-shadow: var(--shadow); pointer-events: auto; white-space: nowrap; z-index: 4;
+}
+.banner-dot {
+  width: 8px; height: 8px; border-radius: 999px; background: var(--ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent);
+  animation: avm-pulse 1.6s ease-in-out infinite; flex: none;
+}
+@keyframes avm-pulse { 50% { opacity: 0.4; } }
+.banner-text { font-size: 12px; color: var(--fg); }
+.banner-stop {
+  border: 0; background: var(--surface); padding: 3px 9px; border-radius: 999px;
+  font-size: 11px; font-weight: 600; display: inline-flex; align-items: center; gap: 5px;
+}
+.banner-select:hover, .banner-marks:hover { background: var(--border); }
+.banner-stop:hover { background: var(--border); }
+.banner-stop kbd {
+  font: 600 10px/1 var(--mono); padding: 2px 4px; border-radius: 3px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--muted);
+}
+.drawer {
+  position: fixed; top: 12px; right: 12px; bottom: 12px; width: 390px;
+  max-width: calc(100vw - 24px); display: flex; flex-direction: column;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 14px;
+  box-shadow: var(--shadow); pointer-events: auto; z-index: 3; overflow: hidden;
+}
+.d-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 11px 10px 11px 16px; border-bottom: 1px solid var(--border); flex: none;
+}
+.d-brand { display: flex; align-items: center; gap: 8px; }
+.d-logo {
+  width: 22px; height: 22px; border-radius: 7px; background: #2563eb; color: #fff;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 13px; font-weight: 700; flex: none;
+}
+.d-title { font-size: 13px; font-weight: 700; letter-spacing: .01em; }
+.d-close {
+  width: 26px; height: 26px; border: 0; border-radius: 8px; background: transparent;
+  color: var(--muted); font-size: 18px; line-height: 1;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.d-close:hover { background: var(--surface); color: var(--fg); }
+.d-body { flex: 1; overflow-y: auto; padding: 14px 16px 16px; }
+.d-clicked {
+  padding: 10px 12px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 10px;
+}
+.d-label {
+  font-size: 10px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: .08em; color: var(--muted);
+}
+.d-clicked-text { margin-top: 2px; font-size: 14px; font-weight: 600; word-break: break-word; }
+.d-section { margin-top: 14px; }
+.d-section-title {
+  font-size: 11px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: .07em; color: var(--muted); margin-bottom: 8px;
+}
+.d-matches { display: flex; flex-direction: column; gap: 8px; }
+.m-card {
+  border: 1px solid var(--border); border-left: 3px solid var(--c);
+  border-radius: 10px; padding: 10px 12px; background: var(--bg);
+}
+.m-head { display: flex; align-items: center; gap: 6px; }
+.m-url {
+  flex: 1; min-width: 0; font: 12px/1.4 var(--mono);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.m-status { font: 700 11px/1.5 var(--mono); flex: none; }
+.m-op { margin-top: 4px; font-size: 11px; color: var(--muted); }
+.m-path-row { margin-top: 8px; }
+.m-path {
+  display: block; font: 11.5px/1.5 var(--mono); color: var(--accent);
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 6px; padding: 4px 7px; word-break: break-all;
+}
+.m-value {
+  margin-top: 6px; display: flex; gap: 6px; align-items: baseline;
+  font: 12px/1.45 var(--mono);
+}
+.m-eq { color: var(--muted); flex: none; }
+.m-val { word-break: break-all; color: var(--fg); }
+.m-meta { margin-top: 6px; font-size: 11px; color: var(--muted); word-break: break-word; }
+.m-score { margin-top: 8px; display: flex; align-items: baseline; gap: 6px; }
+.m-score-label { color: var(--muted); font-size: 10px; }
+.m-score-value { margin-left: auto; color: var(--accent); font: 700 12px/1.4 var(--mono); }
+.m-score-signals { margin-top: 3px; color: var(--muted); font-size: 10px; word-break: break-word; }
+.m-candidate {
+  margin-bottom: 5px; font-size: 10px; font-weight: 700; color: var(--muted);
+  letter-spacing: .04em; text-transform: uppercase;
+}
+.m-match { margin-top: 8px; display: flex; align-items: flex-start; gap: 7px; }
+.m-reason {
+  flex: none; padding: 2px 6px; border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent); font-size: 10px; font-weight: 700;
+}
+.m-explanation { padding-top: 2px; color: var(--muted); font-size: 11px; }
+.m-evidence {
+  display: grid; gap: 7px; margin-top: 8px; padding: 8px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 7px;
+}
+.m-evidence-item { display: grid; gap: 2px; min-width: 0; }
+.m-field-label {
+  color: var(--muted); font-size: 9px; font-weight: 700;
+  letter-spacing: .06em; text-transform: uppercase;
+}
+.m-evidence-text { font: 11px/1.45 var(--mono); color: var(--fg); word-break: break-word; }
+.d-rank-hint { margin: -4px 0 8px; color: var(--muted); font-size: 11px; }
+.m-actions { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
+.copy-btn {
+  border: 1px solid var(--border); background: var(--surface); border-radius: 6px;
+  padding: 3px 8px; font-size: 11px; font-weight: 600; color: var(--fg);
+}
+.copy-btn:hover { border-color: var(--accent); color: var(--accent); }
+.copy-btn.copied { color: var(--ok); border-color: var(--ok); }
+.m-resp { margin-top: 8px; }
+.m-resp summary {
+  font-size: 11px; font-weight: 600; color: var(--muted);
+  cursor: pointer; user-select: none;
+}
+.m-resp summary:hover { color: var(--accent); }
+.m-json {
+  margin: 6px 0 0; padding: 8px; max-height: 220px; overflow: auto;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+  font: 10.5px/1.5 var(--mono); white-space: pre; color: var(--fg);
+}
+.d-empty {
+  margin-top: 14px; padding: 14px; border: 1px dashed var(--border);
+  border-radius: 10px; background: var(--surface);
+}
+.d-empty-title { font-weight: 600; font-size: 13px; }
+.d-empty-hint { margin-top: 4px; font-size: 12px; color: var(--muted); }
+.d-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 10px 16px; border-top: 1px solid var(--border); flex: none;
+}
+.d-stop {
+  border: 0; border-radius: 8px; padding: 6px 12px;
+  background: #2563eb; color: #fff; font-size: 12px; font-weight: 600;
+}
+.d-stop:hover { filter: brightness(1.08); }
+.d-foot-hint {
+  font: 600 10px/1.5 var(--mono); color: var(--muted);
+  border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px;
+}
+`;
+
+  function ensureUi() {
+    if (host) return;
+
+    host = document.createElement("div");
+    host.id = "avm-host";
+    host.setAttribute("data-avm-root", "");
+    host.style.cssText = [
+      "position: fixed !important",
+      "top: 0 !important",
+      "left: 0 !important",
+      "width: 0 !important",
+      "height: 0 !important",
+      "margin: 0 !important",
+      "padding: 0 !important",
+      "border: 0 !important",
+      "background: none !important",
+      "display: block !important",
+      "visibility: visible !important",
+      "opacity: 1 !important",
+      "pointer-events: none !important",
+      "z-index: 2147483646 !important",
+      "transform: none !important",
+      "overflow: visible !important",
+      "contain: none !important",
+      "filter: none !important"
+    ].join("; ");
+
+    shadow = host.attachShadow({ mode: "open" });
+    const style = document.createElement("style");
+    style.textContent = STYLE;
+    shadow.appendChild(style);
+
+    const layer = h("div", "layer");
+    const hoverBox = h("div", "hoverbox");
+    const tooltip = h("div", "tooltip");
+    const ttHead = h("div", "tt-head");
+    const ttDot = h("span", "dot");
+    const ttMethod = h("span", "tt-method");
+    const ttUrl = h("span", "tt-url");
+    const ttStatus = h("span", "tt-status");
+    ttHead.append(ttDot, ttMethod, ttUrl, ttStatus);
+    const ttPath = h("code", "tt-path");
+    const ttValue = h("div", "tt-value");
+    const ttMatchedText = h("div", "tt-matched-text");
+    const ttMatch = h("div", "tt-match");
+    const ttScore = h("div", "tt-score");
+    const ttHint = h("div", "tt-hint", "Click for details");
+    tooltip.append(ttHead, ttPath, ttValue, ttMatchedText, ttMatch, ttScore, ttHint);
+    layer.append(hoverBox, tooltip);
+
+    const banner = h("div", "banner");
+    const bannerDot = h("span", "banner-dot");
+    const bannerText = h("span", "banner-text", "Select mode · hover a match, then click to inspect");
+    const bannerStop = h("button", "banner-stop");
+    bannerStop.type = "button";
+    bannerStop.append(document.createTextNode("Stop"), h("kbd", null, "Esc"));
+    bannerStop.addEventListener("click", disableInspect);
+    banner.append(bannerDot, bannerText, bannerStop);
+
+    const drawer = h("aside", "drawer");
+    drawer.hidden = true;
+
+    shadow.append(layer, banner, drawer);
+    (document.documentElement || document.body).appendChild(host);
+
+    ui = {
+      layer,
+      hoverBox,
+      tooltip,
+      ttDot,
+      ttMethod,
+      ttUrl,
+      ttStatus,
+      ttPath,
+      ttValue,
+      ttMatchedText,
+      ttMatch,
+      ttScore,
+      banner,
+      bannerText,
+      drawer
+    };
+    updateBanner();
+  }
+
+  function updateBanner() {
+    if (!ui) return;
+    ui.bannerText.textContent = "Select mode · hover a match, then click to inspect";
+  }
+
+  // ---------------------------------------------------------------------------
+  // Match the hovered or clicked element
+  // ---------------------------------------------------------------------------
+
+
+  function collectElementContext(el) {
+    const parts = [];
+    const seen = new Set();
+    const add = (value) => {
+      const text = AVM.normalizeText(value);
+      if (!text || text.length > 120 || parts.length >= 24 || seen.has(text)) return;
+      seen.add(text);
+      parts.push(text);
+    };
+
+    for (let current = el, depth = 0; current && depth < 4 && current !== document.body; current = current.parentElement, depth++) {
+      for (const name of ["aria-label", "title", "name", "id", "class", "data-testid"]) {
+        add(current.getAttribute && current.getAttribute(name));
+      }
+    }
+
+    if (el.labels) {
+      for (const label of el.labels) add(label.textContent);
+    }
+
+    const cell = el.closest && el.closest("td, th, [role='gridcell'], [role='cell']");
+    const row = cell && cell.closest("tr, [role='row']");
+    if (row && cell) {
+      const column = Array.prototype.indexOf.call(row.children, cell);
+      const table = row.closest("table");
+      const headerRow = table && table.querySelector("thead tr");
+      const header = headerRow && headerRow.children[column];
+      if (header) add(header.textContent);
+    }
+
+    return parts.join(" ");
+  }
+  // ---------------------------------------------------------------------------
+  // Hover + click inspection
+  // ---------------------------------------------------------------------------
+
+  function onMouseMove(event) {
+    if (!inspectOn || !ui) return;
+    const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+    if (host && path.includes(host)) {
+      clearPendingHover();
+      return;
+    }
+    pendingPointer = { x: event.clientX, y: event.clientY, target: event.target };
+    if (!hoverRaf) hoverRaf = requestAnimationFrame(processHover);
+  }
+
+  function textPartAtPoint(target, x, y) {
+    let node = null;
+    let offset = -1;
+    if (typeof document.caretPositionFromPoint === "function") {
+      const caret = document.caretPositionFromPoint(x, y);
+      if (caret) {
+        node = caret.offsetNode;
+        offset = caret.offset;
+      }
+    } else if (typeof document.caretRangeFromPoint === "function") {
+      const caret = document.caretRangeFromPoint(x, y);
+      if (caret) {
+        node = caret.startContainer;
+        offset = caret.startOffset;
+      }
+    }
+    if (!node || node.nodeType !== Node.TEXT_NODE || !target.contains(node)) return null;
+
+    const text = node.nodeValue || "";
+    PARTIAL_TOKEN_RE.lastIndex = 0;
+    let token;
+    while ((token = PARTIAL_TOKEN_RE.exec(text)) !== null) {
+      const start = token.index;
+      const end = start + token[0].length;
+      if (offset >= start && offset <= end) {
+        const range = document.createRange();
+        range.setStart(node, start);
+        range.setEnd(node, end);
+        return { text: token[0], range };
+      }
+    }
+    return { text: "", range: null };
+  }
+
+  function processHover() {
+    hoverRaf = 0;
+    const pending = pendingPointer;
+    pendingPointer = null;
+    if (!inspectOn || !ui || !pending) {
+      hideHover();
+      return;
+    }
+
+    const target = pending.target;
+    if (!(target instanceof Element) || (host && (target === host || host.contains(target))) || !isVisibleElement(target)) {
+      hideHover();
+      return;
+    }
+
+    const textPart = textPartAtPoint(target, pending.x, pending.y);
+    if (textPart && !textPart.text) {
+      hideHover();
+      return;
+    }
+    const match = findMatchesForElement(target, textPart ? textPart.text : undefined).matches[0];
+    if (!match) {
+      hideHover();
+      return;
+    }
+
+    const color = colorForCapture(match.captureId);
+    ui.hoverBox.style.setProperty("--c", color);
+    ui.hoverBox.classList.add("marked");
+    positionHoverBox(textPart ? textPart.range.getBoundingClientRect() : target.getBoundingClientRect());
+
+    ui.ttDot.style.setProperty("--c", color);
+    ui.ttMethod.textContent = match.method;
+    ui.ttMethod.className = "tt-method method-" + String(match.method).toLowerCase();
+    ui.ttUrl.textContent = displayUrl(match.url);
+    ui.ttUrl.title = match.url;
+    ui.ttStatus.textContent = String(match.status || "—");
+    ui.ttStatus.className = "tt-status " + (match.status >= 400 || match.status === 0 ? "err" : "ok");
+    ui.ttPath.textContent = match.path || "(root)";
+    ui.ttValue.textContent = "= " + formatValueDisplay(match);
+    ui.ttMatchedText.textContent = "Page text: “" + truncate(match.pageText || match.matchedText, 100) + "”";
+    const matchInfo = MATCH_TYPE_INFO[match.matchType];
+    ui.ttMatch.textContent = matchInfo
+      ? matchInfo.label + " · " + matchInfo.explanation
+      : String(match.matchType || "");
+    ui.ttScore.textContent = "Heuristic score " + match.score + "/100 · not a probability";
+
+    const tooltip = ui.tooltip;
+    tooltip.style.display = "block";
+    const ttRect = tooltip.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let left = pending.x + 16;
+    let top = pending.y + 18;
+    if (left + ttRect.width > vw - 8) left = Math.max(8, pending.x - ttRect.width - 14);
+    if (top + ttRect.height > vh - 8) top = Math.max(8, pending.y - ttRect.height - 14);
+    tooltip.style.transform = "translate(" + Math.round(left) + "px, " + Math.round(top) + "px)";
+  }
+
+  function positionHoverBox(rect) {
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      ui.hoverBox.style.display = "none";
+      return;
+    }
+    ui.hoverBox.style.display = "block";
+    ui.hoverBox.style.transform = "translate(" + Math.round(rect.left) + "px, " + Math.round(rect.top) + "px)";
+    ui.hoverBox.style.width = Math.round(rect.width) + "px";
+    ui.hoverBox.style.height = Math.round(rect.height) + "px";
+  }
+
+  function hideHover() {
+    if (!ui) return;
+    ui.hoverBox.style.display = "none";
+    ui.hoverBox.classList.remove("marked");
+    ui.hoverBox.style.removeProperty("--c");
+    ui.tooltip.style.display = "none";
+  }
+
+  function clearPendingHover() {
+    hideHover();
+    if (hoverRaf) {
+      cancelAnimationFrame(hoverRaf);
+      hoverRaf = 0;
+    }
+    pendingPointer = null;
+  }
+
+  function onScroll() {
+    clearPendingHover();
+  }
+
+  function onResize() {
+    clearPendingHover();
+  }
+
+  function blockEvent(event) {
+    if (!inspectOn) return;
+    const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+    if (host && path.includes(host)) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+
+    if (event.type === "click") {
+      const target = event.target;
+      if (target instanceof Element && !(host && (target === host || host.contains(target)))) {
+        inspectElement(target, event.clientX, event.clientY);
+      }
+    }
+  }
+
+  function onKeyDown(event) {
+    if (!inspectOn) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      disableInspect();
+    }
+  }
+
+  function collectElementTexts(el) {
+    const texts = [];
+    const push = (text) => {
+      const normalized = AVM.normalizeText(text);
+      if (!normalized || normalized.length > 400) return;
+      if (texts.length < 120 && !texts.includes(normalized)) texts.push(normalized);
+    };
+
+    if (el === document.body || el === document.documentElement) return texts;
+
+    if (el.matches && el.matches("input, textarea")) {
+      if (el.tagName === "INPUT" && NON_TEXT_INPUT_TYPES.has(String(el.type || "").toLowerCase())) return texts;
+      push(el.value);
+      return texts;
+    }
+    if (el.matches && el.matches("select")) {
+      const option = el.options && el.options[el.selectedIndex];
+      if (option) push(option.textContent);
+      return texts;
+    }
+
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = node.parentElement;
+        if (!parent || SKIP_TAGS.has(parent.tagName)) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    let node;
+    while ((node = walker.nextNode()) && texts.length < 120) {
+      if (node.nodeValue && node.nodeValue.trim()) push(node.nodeValue);
+    }
+
+    if (texts.length < 60 && el.querySelectorAll) {
+      const fields = el.querySelectorAll("input, textarea");
+      const limit = Math.min(fields.length, 40);
+      for (let i = 0; i < limit && texts.length < 120; i++) {
+        const field = fields[i];
+        const type = String(field.type || "").toLowerCase();
+        if (field.tagName === "INPUT" && NON_TEXT_INPUT_TYPES.has(type)) continue;
+        push(field.value);
+      }
+    }
+    return texts;
+  }
+
+  function findMatchesForElement(el, textOverride) {
+    const texts = textOverride === undefined ? collectElementTexts(el) : [textOverride];
+    const contextText = collectElementContext(el);
+    const cached = elementMatchCache.get(el);
+    if (cached && cached.contextText === contextText && sameTextList(cached.texts, texts)) return cached.result;
+
+    const index = getSearchIndex();
+    const byKey = new Map();
+    for (const text of texts) {
+      const rawMatches = AVM.findMatches(text, index, { mode: "inspect", maxResults: 24, maxTextLength: 600 });
+      const ranked = AVM.rankMatches(rawMatches, { pageUrl: location.href, contextText, visibleText: text });
+      for (const match of ranked) {
+        match.pageText = text;
+        const key = JSON.stringify([match.captureId, match.path]);
+        const previous = byKey.get(key);
+        if (!previous || isBetterMatch(match, previous)) {
+          byKey.set(key, match);
+        } else if (previous.tier === match.tier && match.matchedText.length > previous.matchedText.length) {
+          previous.matchedText = match.matchedText;
+        }
+      }
+    }
+
+    const matches = Array.from(byKey.values()).sort((a, b) => {
+      if (a.score !== b.score) return b.score - a.score;
+      if (a.tier !== b.tier) return a.tier - b.tier;
+      const aLength = String(a.value).length;
+      const bLength = String(b.value).length;
+      if (aLength !== bLength) return bLength - aLength;
+      return (b.time || 0) - (a.time || 0);
+    });
+    const result = { texts, matches };
+    elementMatchCache.set(el, { contextText, texts, result });
+    return result;
+  }
+
+  function sameTextList(left, right) {
+    if (left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i++) {
+      if (left[i] !== right[i]) return false;
+    }
+    return true;
+  }
+
+  function inspectElement(el, x, y) {
+    if (!inspectOn || !ui) return;
+    clearPendingHover();
+    const textPart = Number.isFinite(x) && Number.isFinite(y) ? textPartAtPoint(el, x, y) : null;
+    const result = findMatchesForElement(el, textPart ? textPart.text : undefined);
+    renderDrawer({ texts: result.texts, matches: result.matches, total: result.matches.length });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Drawer rendering
+  // ---------------------------------------------------------------------------
+
+  function emptyState(title, hint) {
+    const box = h("div", "d-empty");
+    box.append(h("div", "d-empty-title", title), h("div", "d-empty-hint", hint));
+    return box;
+  }
+
+  async function copyText(text, button) {
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch {
+      try {
+        const helper = document.createElement("textarea");
+        helper.value = text;
+        helper.style.cssText = "position: fixed; opacity: 0; left: -9999px; top: 0;";
+        shadow.appendChild(helper);
+        helper.select();
+        ok = document.execCommand("copy");
+        helper.remove();
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok && button) {
+      const previous = button.textContent;
+      button.textContent = "Copied";
+      button.classList.add("copied");
+      setTimeout(() => {
+        button.textContent = previous;
+        button.classList.remove("copied");
+      }, 1200);
+    }
+  }
+
+  function buildJsonPreview(capture) {
+    let text;
+    try {
+      text = JSON.stringify(capture.json, null, 2);
+    } catch {
+      text = String(capture.json);
+    }
+    if (text.length > 6000) text = text.slice(0, 6000) + "\n… (truncated)";
+    return text;
+  }
+
+  function renderMatchCard(match, capture, candidateNumber, candidateTotal) {
+    const color = colorForCapture(match.captureId);
+    const card = h("article", "m-card");
+    card.style.setProperty("--c", color);
+    card.append(
+      h(
+        "div",
+        "m-candidate",
+        "Candidate " + candidateNumber + " of " + candidateTotal + (candidateNumber === 1 ? " · highest-ranked" : "")
+      )
+    );
+
+    const head = h("div", "m-head");
+    head.append(h("span", "dot"));
+    head.append(h("span", "method method-" + String(match.method).toLowerCase(), match.method));
+    const urlEl = h("span", "m-url", displayUrl(match.url));
+    urlEl.title = match.url;
+    head.append(urlEl);
+    head.append(
+      h("span", "m-status " + (match.status >= 400 || match.status === 0 ? "err" : "ok"), match.status || "—")
+    );
+    card.append(head);
+
+    if (match.operationName) {
+      card.append(h("div", "m-op", "GraphQL · " + match.operationName));
+    }
+
+    const pathRow = h("div", "m-path-row");
+    pathRow.append(h("code", "m-path", match.path || "(root)"));
+    card.append(pathRow);
+
+    const matchInfo = MATCH_TYPE_INFO[match.matchType] || {
+      label: String(match.matchType || "unknown match"),
+      explanation: "The page text matched this API value."
+    };
+    const reason = h("div", "m-match");
+    reason.append(h("span", "m-reason", matchInfo.label), h("span", "m-explanation", matchInfo.explanation));
+    card.append(reason);
+
+    const score = h("div", "m-score");
+    score.append(
+      h("span", "m-score-label", "Heuristic score · not a probability"),
+      h("strong", "m-score-value", match.score + "/100")
+    );
+    card.append(score);
+    const scoreSignals = match.scoreSignals || [];
+    card.append(
+      h(
+        "div",
+        "m-score-signals",
+        scoreSignals.length
+          ? scoreSignals.map((signal) => signal.label + " (+" + signal.points + ")").join(" · ")
+          : "No extra URL/path context signals"
+      )
+    );
+
+    const evidence = h("div", "m-evidence");
+    const pageText = h("div", "m-evidence-item");
+    pageText.append(
+      h("span", "m-field-label", "Matched page text"),
+      h("code", "m-evidence-text", "“" + truncate(match.pageText || match.matchedText, 120) + "”")
+    );
+    const apiValue = h("div", "m-evidence-item");
+    apiValue.append(
+      h("span", "m-field-label", "API value"),
+      h("code", "m-evidence-text", "= " + formatValueDisplay(match))
+    );
+    evidence.append(pageText, apiValue);
+    card.append(evidence);
+
+    const metaParts = [formatClock(match.time)];
+    if (capture.durationMs != null) metaParts.push(capture.durationMs + " ms");
+    card.append(h("div", "m-meta", metaParts.join(" · ")));
+
+    const actions = h("div", "m-actions");
+    const copyPath = h("button", "copy-btn", "Copy path");
+    copyPath.type = "button";
+    copyPath.addEventListener("click", () => copyText(match.path, copyPath));
+    const copyUrl = h("button", "copy-btn", "Copy URL");
+    copyUrl.type = "button";
+    copyUrl.addEventListener("click", () => copyText(match.url, copyUrl));
+    actions.append(copyPath, copyUrl);
+    card.append(actions);
+
+    const details = h("details", "m-resp");
+    const summary = h("summary", null, "Response JSON");
+    const pre = h("pre", "m-json");
+    details.append(summary, pre);
+    details.addEventListener("toggle", () => {
+      if (details.open && !pre.textContent) pre.textContent = buildJsonPreview(capture);
+    });
+    card.append(details);
+
+    return card;
+  }
+
+  function renderDrawer(info) {
+    const drawer = ui.drawer;
+    drawer.replaceChildren();
+    drawer.hidden = false;
+
+    const header = h("header", "d-header");
+    const brand = h("div", "d-brand");
+    brand.append(h("span", "d-logo", "⇄"), h("span", "d-title", "API Value Mapper"));
+    const closeBtn = h("button", "d-close", "×");
+    closeBtn.type = "button";
+    closeBtn.title = "Close";
+    closeBtn.setAttribute("aria-label", "Close");
+    closeBtn.addEventListener("click", () => {
+      drawer.hidden = true;
+    });
+    header.append(brand, closeBtn);
+    drawer.append(header);
+
+    const body = h("div", "d-body");
+    const clicked = h("div", "d-clicked");
+    clicked.append(h("div", "d-label", "Selected value"));
+    const primary = info.texts[0] || "";
+    let snippet = truncate(primary, 110);
+    if (info.texts.length > 1) snippet += " (+" + (info.texts.length - 1) + " more)";
+    clicked.append(h("div", "d-clicked-text", snippet || "(empty)"));
+    body.append(clicked);
+
+    if (!captures.length) {
+      body.append(
+        emptyState("No API responses captured yet", "Use the page normally to trigger requests, then click the value again.")
+      );
+    } else if (!info.matches.length) {
+      body.append(
+        emptyState(
+          "No API value matches this element",
+          "Only JSON responses from fetch and XMLHttpRequest are indexed. Hover a different value or trigger another API response."
+        )
+      );
+    } else {
+      const section = h("div", "d-section");
+      const shown = Math.min(info.total, DRAWER_MATCH_LIMIT);
+      const candidateLabel = info.total === 1 ? "1 candidate match" : info.total + " candidate matches";
+      section.append(
+        h("div", "d-section-title", candidateLabel + (info.total > shown ? " · showing " + shown : ""))
+      );
+      if (info.total > 1) {
+        section.append(
+          h(
+            "div",
+            "d-rank-hint",
+            "Match type sets the score band; UI, JSON-path and request context add points. Not a probability. Ties prefer longer values, then newer responses."
+          )
+        );
+      }
+      const list = h("div", "d-matches");
+      for (const match of info.matches.slice(0, DRAWER_MATCH_LIMIT)) {
+        const capture = captures.find((c) => c.id === match.captureId);
+        if (!capture) continue;
+        list.append(renderMatchCard(match, capture, list.children.length + 1, info.total));
+      }
+      section.append(list);
+      body.append(section);
+    }
+
+    drawer.append(body);
+
+    const footer = h("footer", "d-foot");
+    const stop = h("button", "d-stop", "Stop inspecting");
+    stop.type = "button";
+    stop.addEventListener("click", disableInspect);
+    footer.append(stop, h("span", "d-foot-hint", "Esc"));
+    drawer.append(footer);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lifecycle
+  // ---------------------------------------------------------------------------
+
+
+  function listen(target, type, handler, options) {
+    target.addEventListener(type, handler, options);
+    lifecycle.push([target, type, handler, options]);
+  }
+
+  function unlistenAll() {
+    for (const [target, type, handler, options] of lifecycle) {
+      target.removeEventListener(type, handler, options);
+    }
+    lifecycle = [];
+  }
+
+  function attachListeners() {
+    listen(window, "mousemove", onMouseMove, { capture: true, passive: true });
+    listen(window, "scroll", onScroll, { capture: true, passive: true });
+    listen(window, "resize", onResize, { passive: true });
+    listen(window, "mouseleave", hideHover, { passive: true });
+    listen(document, "mouseleave", hideHover, { passive: true });
+    listen(window, "blur", hideHover, { passive: true });
+    listen(window, "keydown", onKeyDown, { capture: true });
+    for (const type of BLOCK_EVENTS) {
+      listen(window, type, blockEvent, { capture: true });
+    }
+  }
+
+  function enableInspect() {
+    if (inspectOn) return;
+    inspectOn = true;
+    ensureUi();
+    attachListeners();
+  }
+
+  function disableInspect() {
+    if (!inspectOn) return;
+    inspectOn = false;
+    unlistenAll();
+    clearPendingHover();
+    elementMatchCache = new WeakMap();
+    if (host) {
+      host.remove();
+      host = null;
+    }
+    shadow = null;
+    ui = null;
+  }
+
+  function clearAllCaptures() {
+    captures.length = 0;
+    searchIndex = null;
+    searchDirty = true;
+    elementMatchCache = new WeakMap();
+    if (inspectOn) {
+      if (ui) ui.drawer.hidden = true;
+      clearPendingHover();
+    }
+    notifyBadge();
+  }
+
+  function buildState() {
+    return {
+      ok: true,
+      inspectEnabled: inspectOn,
+      pageUrl: location.href,
+      captures: captures.map((capture) => ({
+        id: capture.id,
+        method: capture.method,
+        url: capture.url,
+        status: capture.status,
+        time: capture.time,
+        durationMs: capture.durationMs,
+        operationName: capture.operationName,
+        valueCount: capture.index ? capture.index.valueCount : 0
+      }))
+    };
+  }
+
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (!message || typeof message !== "object" || sender.id !== chrome.runtime.id) return;
+    try {
+      if (message.type === "avm:state") {
+        sendResponse(buildState());
+      } else if (message.type === "avm:inspect") {
+        if (message.enabled) enableInspect();
+        else disableInspect();
+        sendResponse(buildState());
+      } else if (message.type === "avm:clear") {
+        clearAllCaptures();
+        sendResponse(buildState());
+      }
+    } catch (error) {
+      sendResponse({ ok: false, error: String((error && error.message) || error) });
+    }
+  });
+
+  notifyBadge();
+})();

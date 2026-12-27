@@ -1,0 +1,740 @@
+/*
+ * End-to-end test for API Value Mapper.
+ *
+ * Spawns demo/server.mjs, launches Chrome with the unpacked extension, drives the demo page
+ * through raw CDP (no npm dependencies), and verifies captures, inspect overlay, drawer, popup.
+ *
+ * Usage: node test/e2e.mjs
+ * Env:   CHROME_PATH=<browser binary>   AVM_KEEP=1 (keep profile dir / screenshots)
+ */
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, "..");
+const artifactsDir = path.join(here, "artifacts");
+
+// Branded Chrome 137+ ignores --load-extension, so prefer Edge / Chromium / Chrome for Testing.
+// Override with CHROME_PATH=<path to Chrome for Testing or Chromium>.
+const CHROME_CANDIDATES = [
+  process.env.CHROME_PATH,
+  "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+  "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+  "C:\\Program Files\\Google\\Chrome for Testing\\Application\\chrome.exe",
+  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+  "/usr/bin/google-chrome",
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+].filter(Boolean);
+
+const chromePath = CHROME_CANDIDATES.find((candidate) => fs.existsSync(candidate));
+if (!chromePath) throw new Error("No Chrome/Edge binary found. Set CHROME_PATH.");
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitFor(label, fn, timeoutMs = 12000, intervalMs = 100) {
+  const started = Date.now();
+  let lastError = null;
+  while (Date.now() - started < timeoutMs) {
+    try {
+      const value = await fn();
+      if (value) return value;
+    } catch (error) {
+      lastError = error;
+    }
+    await sleep(intervalMs);
+  }
+  throw new Error("Timed out waiting for " + label + (lastError ? ": " + lastError.message : ""));
+}
+
+class CDP {
+  constructor(wsUrl, label) {
+    this.wsUrl = wsUrl;
+    this.label = label;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.events = [];
+  }
+
+  async connect() {
+    this.ws = new WebSocket(this.wsUrl);
+    await new Promise((resolve, reject) => {
+      this.ws.addEventListener("open", resolve, { once: true });
+      this.ws.addEventListener("error", () => reject(new Error("CDP socket error for " + this.label)), { once: true });
+    });
+    this.ws.addEventListener("message", (event) => {
+      const raw = typeof event.data === "string" ? event.data : Buffer.from(event.data).toString("utf8");
+      const msg = JSON.parse(raw);
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(msg.error.message + " (" + this.label + ")"));
+        else resolve(msg.result);
+      } else if (msg.method) {
+        this.events.push(msg);
+      }
+    });
+    return this;
+  }
+
+  send(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async evaluate(expression) {
+    const res = await this.send("Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true
+    });
+    if (res.exceptionDetails) {
+      const err = res.exceptionDetails.exception;
+      throw new Error("Evaluate failed (" + this.label + "): " + ((err && err.description) || res.exceptionDetails.text) + "\n" + expression);
+    }
+    return res.result ? res.result.value : undefined;
+  }
+
+  close() {
+    try {
+      this.ws.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+async function listTargets(port) {
+  const response = await fetch("http://127.0.0.1:" + port + "/json/list");
+  if (!response.ok) throw new Error("Target list failed: " + response.status);
+  return response.json();
+}
+
+async function clickAt(cdp, x, y) {
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 });
+}
+
+async function hoverAt(cdp, x, y) {
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+}
+
+
+async function centerOf(cdp, expression) {
+  return cdp.evaluate(`(() => { const el = ${expression}; if (!el) throw new Error("element not found"); el.scrollIntoView({ block: "center", inline: "center" }); const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+}
+
+async function centerOfText(cdp, expression, text) {
+  return cdp.evaluate(`(() => {
+    const el = ${expression};
+    if (!el) throw new Error("text element not found");
+    el.scrollIntoView({ block: "center", inline: "center" });
+    const needle = ${JSON.stringify(text)};
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const start = node.nodeValue.indexOf(needle);
+      if (start < 0) continue;
+      const range = document.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, start + needle.length);
+      const rect = range.getBoundingClientRect();
+      const container = el.getBoundingClientRect();
+      return {
+        x: rect.left + rect.width / 2,
+        y: rect.top + rect.height / 2,
+        width: Math.round(rect.width),
+        containerWidth: Math.round(container.width)
+      };
+    }
+    throw new Error("text fragment not found");
+  })()`);
+}
+
+const step = (name) => console.log("• " + name);
+
+const demoPort = 4300 + Math.floor(Math.random() * 500);
+const cdpPort = 9200 + Math.floor(Math.random() * 500);
+const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "avm-e2e-"));
+const demoUrl = "http://127.0.0.1:" + demoPort + "/";
+
+const children = [];
+let chromeStderr = "";
+let sw = null;
+let page = null;
+let popup = null;
+
+function cleanup() {
+  for (const child of children) {
+    try {
+      child.kill();
+    } catch {
+      /* ignore */
+    }
+  }
+  if (sw) sw.close();
+  if (page) page.close();
+  if (popup) popup.close();
+  if (!process.env.AVM_KEEP) {
+    try {
+      fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+try {
+  fs.mkdirSync(artifactsDir, { recursive: true });
+
+  // ---------------------------------------------------------------------------
+  // 1. Start demo server + Chrome with unpacked extension
+  // ---------------------------------------------------------------------------
+  step("Starting demo server on port " + demoPort);
+  const server = spawn(process.execPath, [path.join(root, "demo", "server.mjs")], {
+    env: { ...process.env, PORT: String(demoPort), HOST: "127.0.0.1" },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  children.push(server);
+  await waitFor("demo server", async () => {
+    const response = await fetch("http://127.0.0.1:" + demoPort + "/api/profile");
+    return response.ok;
+  }, 8000);
+
+  step("Launching Chrome: " + chromePath);
+  const chrome = spawn(
+    chromePath,
+    [
+      "--headless=new",
+      "--disable-gpu",
+      "--hide-scrollbars",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-features=Translate,msEdgeTranslate",
+      "--user-data-dir=" + profileDir,
+      "--disable-extensions-except=" + root,
+      "--load-extension=" + root,
+      "--remote-debugging-port=" + cdpPort,
+      "--window-size=1280,900",
+      "about:blank"
+    ],
+    { stdio: ["ignore", "ignore", "pipe"] }
+  );
+  children.push(chrome);
+  chrome.stderr.on("data", (chunk) => {
+    chromeStderr += chunk.toString();
+  });
+
+  await waitFor("Chrome CDP endpoint", async () => {
+    const response = await fetch("http://127.0.0.1:" + cdpPort + "/json/version");
+    return response.ok;
+  }, 15000);
+  const targets = await waitFor("page target", async () => {
+    const list = await listTargets(cdpPort);
+    return list.some((target) => target.type === "page") ? list : null;
+  }, 8000);
+  const pageTarget = targets.find((target) => target.type === "page");
+
+  // ---------------------------------------------------------------------------
+  // 2. Load demo page, verify captures
+  // ---------------------------------------------------------------------------
+  page = await new CDP(pageTarget.webSocketDebuggerUrl, "page").connect();
+  await page.send("Page.enable");
+  await page.send("Runtime.enable");
+  step("Navigating to " + demoUrl);
+  await page.send("Page.navigate", { url: demoUrl });
+
+  await waitFor("demo orders to render", async () => {
+    const count = await page.evaluate(`document.querySelectorAll("#orders-body tr[data-order-id]").length`);
+    return count === 6;
+  }, 12000);
+  await sleep(400);
+
+  step("Waiting for extension service worker target");
+  const extTarget = await waitFor("extension service worker", async () => {
+    const list = await listTargets(cdpPort);
+    return list.find(
+      (target) =>
+        target.type === "service_worker" &&
+        String(target.url).startsWith("chrome-extension://") &&
+        String(target.url).endsWith("/src/background.js")
+    );
+  }, 15000);
+  const extensionId = new URL(extTarget.url).host;
+  sw = await new CDP(extTarget.webSocketDebuggerUrl, "service-worker").connect();
+  await sw.send("Runtime.enable");
+
+  const tabs = await sw.evaluate(`chrome.tabs.query({}).then((list) => list.map((t) => ({ id: t.id, url: t.url || "", active: !!t.active, windowId: t.windowId })))`);
+  const demoTab = tabs.find((tab) => tab.url.startsWith(demoUrl)) || tabs.find((tab) => tab.active);
+  assert.ok(demoTab && demoTab.id != null, "demo tab not found: " + JSON.stringify(tabs));
+  const demoTabId = demoTab.id;
+  const sendToTab = (message) => sw.evaluate(`chrome.tabs.sendMessage(${demoTabId}, ${JSON.stringify(message)})`);
+
+  const state1 = await waitFor("5 captured responses", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state && state.ok && state.captures.length >= 5 ? state : null;
+  }, 8000);
+
+  const urls = state1.captures.map((capture) => capture.url);
+  for (const expected of [
+    "/api/profile",
+    "/api/orders?status=all",
+    "/api/graphql",
+    "/api/team",
+    "/api/announcements"
+  ]) {
+    assert.ok(urls.some((url) => url.includes(expected)), "missing capture " + expected + " in " + JSON.stringify(urls));
+  }
+  const gql = state1.captures.find((capture) => capture.url.includes("/api/graphql"));
+  assert.equal(gql.method, "POST");
+  assert.equal(gql.operationName, "ProductDetails");
+  assert.equal(state1.inspectEnabled, false);
+  console.log("  captured:", state1.captures.map((c) => c.method + " " + new URL(c.url).pathname).join(", "));
+
+  // ---------------------------------------------------------------------------
+  // 3. Enable Select mode and hover-preview a match
+  // ---------------------------------------------------------------------------
+  step("Enabling Select mode");
+  const enabled = await sendToTab({ type: "avm:inspect", enabled: true });
+  assert.equal(enabled.inspectEnabled, true);
+
+  const mode = await page.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    return {
+      banner: sr.querySelector(".banner-text").textContent,
+      rect: getComputedStyle(sr.querySelector(".hoverbox")).display,
+      drawerHidden: sr.querySelector(".drawer").hidden
+    };
+  })()`);
+  assert.match(mode.banner, /Select mode · hover a match/);
+  assert.equal(mode.rect, "none", "preview rectangle should wait until the pointer hovers a match");
+  assert.equal(mode.drawerHidden, true);
+
+  step("Hovering the first order total previews its match");
+  const totalPoint = await centerOf(page, `document.querySelector('[data-testid="order-total"]')`);
+  await hoverAt(page, totalPoint.x, totalPoint.y);
+  const preview = await waitFor("hover match preview", async () => {
+    const info = await page.evaluate(`(() => {
+      const sr = document.querySelector("#avm-host").shadowRoot;
+      const box = sr.querySelector(".hoverbox");
+      const tooltip = sr.querySelector(".tooltip");
+      const target = document.elementFromPoint(${totalPoint.x}, ${totalPoint.y});
+      return {
+        rect: box.style.display,
+        marked: box.classList.contains("marked"),
+        width: box.style.width,
+        expectedWidth: Math.round(target.getBoundingClientRect().width) + "px",
+        tooltip: tooltip.style.display,
+        text: tooltip.textContent,
+        matchedText: sr.querySelector(".tt-matched-text").textContent,
+        path: sr.querySelector(".tt-path").textContent
+      };
+    })()`);
+    return info.rect === "block" && info.tooltip === "block" ? info : null;
+  }, 4000);
+  assert.equal(preview.marked, true);
+  assert.equal(preview.width, preview.expectedWidth);
+  assert.equal(preview.path, "data.orders[0].total");
+  assert.match(preview.matchedText, /1,249\.50/);
+  assert.match(preview.text, /GET/);
+  assert.match(preview.text, /\/api\/orders\?status=all/);
+  assert.match(preview.text, /1249\.5/);
+  assert.match(preview.text, /formatted number match/);
+  assert.match(preview.text, new RegExp("Heuristic score [0-9]+/100"));
+  assert.match(preview.text, /not a probability/);
+  const hoverShot = await page.send("Page.captureScreenshot", { format: "png" });
+  fs.writeFileSync(path.join(artifactsDir, "hover-preview.png"), Buffer.from(hoverShot.data, "base64"));
+
+  step("Hovering a currency token inside slash-delimited text");
+  const originalProductPrice = await page.evaluate(`document.querySelector("#product-price").textContent`);
+  await page.evaluate('document.querySelector("#product-price").textContent = "$129.99/month for 10 pages/month"');
+  const pricePoint = await centerOfText(page, `document.querySelector("#product-price")`, "$129.99");
+  await hoverAt(page, pricePoint.x, pricePoint.y);
+  const pricePreview = await waitFor("partial currency preview", async () => {
+    const info = await page.evaluate(`(() => {
+      const sr = document.querySelector("#avm-host").shadowRoot;
+      const box = sr.querySelector(".hoverbox");
+      const target = document.querySelector("#product-price");
+      return {
+        rect: box.style.display,
+        width: parseFloat(box.style.width),
+        targetWidth: target.getBoundingClientRect().width,
+        text: sr.querySelector(".tt-matched-text").textContent,
+        matchType: sr.querySelector(".tt-match").textContent,
+        path: sr.querySelector(".tt-path").textContent
+      };
+    })()`);
+    return info.rect === "block" ? info : null;
+  }, 4000);
+  assert.ok(pricePreview.width < pricePreview.targetWidth, "the rectangle should cover the hovered price token, not the whole text node");
+  assert.ok(pricePreview.text.includes("$129.99"));
+  assert.match(pricePreview.path, /price$/i);
+  assert.match(pricePreview.matchType, /formatted number match/);
+  const partialPriceShot = await page.send("Page.captureScreenshot", { format: "png" });
+  fs.writeFileSync(path.join(artifactsDir, "partial-price-preview.png"), Buffer.from(partialPriceShot.data, "base64"));
+  await clickAt(page, pricePoint.x, pricePoint.y);
+  const priceDrawer = await page.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    return { text: sr.querySelector(".drawer").innerText, path: sr.querySelector(".m-path").textContent };
+  })()`);
+  assert.match(priceDrawer.path, /price$/i);
+  assert.ok(priceDrawer.text.includes("129.99"));
+  await page.evaluate(`document.querySelector("#product-price").textContent = ${JSON.stringify(originalProductPrice)};`);
+
+  step("Clicking the previewed total opens match details");
+  const totalClickPoint = await centerOf(page, `document.querySelector('[data-testid="order-total"]')`);
+  await clickAt(page, totalClickPoint.x, totalClickPoint.y);
+  await sleep(200);
+  const drawer1 = await page.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    const drawer = sr.querySelector(".drawer");
+    return {
+      hidden: drawer.hidden,
+      text: drawer.innerText,
+      rect: sr.querySelector(".hoverbox").style.display,
+      tooltip: sr.querySelector(".tooltip").style.display
+    };
+  })()`);
+  assert.equal(drawer1.hidden, false, "drawer should open after click");
+  assert.equal(drawer1.rect, "none", "the hover preview should clear when the drawer opens");
+  assert.equal(drawer1.tooltip, "none");
+  assert.match(drawer1.text, /\$1,249\.50/);
+  assert.match(drawer1.text, /data\.orders\[0\]\.total/);
+  assert.match(drawer1.text, /\/api\/orders\?status=all/);
+  assert.match(drawer1.text, /=\s*1249\.5/);
+  assert.match(drawer1.text, /formatted number match/);
+  assert.match(drawer1.text, /Heuristic score · not a probability/);
+  assert.match(drawer1.text, new RegExp("[0-9]+/100"));
+  assert.ok(drawer1.text.includes("Same page origin (+6)"));
+  assert.ok(drawer1.text.includes("Response key aligns with UI context (+8)"));
+
+  // ---------------------------------------------------------------------------
+  // 5. Exact text match + response preview + copy button
+  // ---------------------------------------------------------------------------
+  step("Hovering and clicking a partial customer name");
+  const namePoint = await centerOfText(page, `document.querySelector('tr[data-order-id="ORD-1042"] .customer-name')`, "Maya");
+  await hoverAt(page, namePoint.x, namePoint.y);
+  const namePreview = await waitFor("partial name hover preview", async () => {
+    const info = await page.evaluate(`(() => {
+      const sr = document.querySelector("#avm-host").shadowRoot;
+      const box = sr.querySelector(".hoverbox");
+      const target = document.querySelector('tr[data-order-id="ORD-1042"] .customer-name');
+      return {
+        rect: box.style.display,
+        width: parseFloat(box.style.width),
+        targetWidth: target.getBoundingClientRect().width,
+        text: sr.querySelector(".tt-matched-text").textContent,
+        matchType: sr.querySelector(".tt-match").textContent,
+        path: sr.querySelector(".tt-path").textContent
+      };
+    })()`);
+    return info.rect === "block" ? info : null;
+  }, 4000);
+  assert.ok(namePreview.width < namePreview.targetWidth, "the rectangle should cover only the hovered word");
+  assert.match(namePreview.text, /Maya/);
+  assert.equal(namePreview.path, "data.orders[0].customer.name");
+  assert.match(namePreview.matchType, /partial text match/);
+  await clickAt(page, namePoint.x, namePoint.y);
+  await sleep(200);
+  const drawer2 = await page.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    const d = sr.querySelector(".drawer");
+    return { hidden: d.hidden, text: d.innerText };
+  })()`);
+  assert.equal(drawer2.hidden, false);
+  assert.match(drawer2.text, /data\.orders\[0\]\.customer\.name/);
+  assert.match(drawer2.text, /"Maya Chen"/);
+  assert.match(drawer2.text, /partial text match/);
+  const candidateDetails = await page.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    const cards = Array.from(sr.querySelectorAll(".m-card"));
+    return {
+      candidates: cards.map((card) => ({
+        rank: card.querySelector(".m-candidate").textContent,
+        path: card.querySelector(".m-path").textContent,
+        url: card.querySelector(".m-url").textContent,
+        reason: card.querySelector(".m-reason").textContent,
+        explanation: card.querySelector(".m-explanation").textContent,
+        pageText: card.querySelectorAll(".m-evidence-text")[0].textContent,
+        apiValue: card.querySelectorAll(".m-evidence-text")[1].textContent,
+        score: Number(card.querySelector(".m-score-value").textContent.replace("/100", "")),
+        scoreSignals: card.querySelector(".m-score-signals").textContent
+      })),
+      rankHint: sr.querySelector(".d-rank-hint") ? sr.querySelector(".d-rank-hint").textContent : ""
+    };
+  })()`);
+  assert.ok(candidateDetails.candidates.length >= 2, "the partial name should show its ranked source candidates");
+  assert.ok(candidateDetails.candidates[0].rank.startsWith("Candidate 1 of "));
+  assert.ok(candidateDetails.candidates[0].rank.endsWith("· highest-ranked"));
+  assert.ok(candidateDetails.candidates[1].rank.startsWith("Candidate 2 of "));
+  assert.equal(candidateDetails.candidates[0].path, "data.orders[0].customer.name");
+  assert.ok(
+    candidateDetails.candidates[0].score > candidateDetails.candidates[1].score,
+    "the order response should outrank the profile response for a customer name"
+  );
+  assert.match(candidateDetails.candidates[0].scoreSignals, /Same page origin/);
+  assert.match(candidateDetails.candidates[0].scoreSignals, /Response key aligns/);
+  assert.deepEqual(
+    Array.from(new Set(candidateDetails.candidates.map((candidate) => candidate.url))).sort(),
+    ["/api/orders?status=all", "/api/profile"]
+  );
+  assert.equal(candidateDetails.candidates[0].reason, "partial text match");
+  assert.match(candidateDetails.candidates[0].explanation, /part of the API value/);
+  assert.equal(candidateDetails.candidates[0].pageText, "“Maya”");
+  assert.equal(candidateDetails.candidates[0].apiValue, '= "Maya Chen"');
+  assert.match(candidateDetails.rankHint, /Match type sets the score band/);
+  assert.match(candidateDetails.rankHint, /Not a probability/);
+
+  step("Expanding response JSON preview");
+  const responsePreview = await page.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    const details = sr.querySelector(".drawer details");
+    details.open = true;
+    details.dispatchEvent(new Event("toggle"));
+    return { open: details.open, text: details.querySelector("pre").textContent.slice(0, 200) };
+  })()`);
+  assert.equal(responsePreview.open, true);
+  assert.match(responsePreview.text, /"orders"/);
+  assert.match(responsePreview.text, /"Maya Chen"/);
+
+  // ---------------------------------------------------------------------------
+  // 6. Close drawer via real click inside shadow DOM, then verify click blocking
+  // ---------------------------------------------------------------------------
+  step("Closing drawer with a real click on the close button");
+  const closePoint = await page.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    const b = sr.querySelector(".d-close");
+    const r = b.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  await clickAt(page, closePoint.x, closePoint.y);
+  await sleep(150);
+  let drawerHidden = await page.evaluate(`document.querySelector("#avm-host").shadowRoot.querySelector(".drawer").hidden`);
+  assert.equal(drawerHidden, true, "drawer should hide after close click");
+
+  step("Hovering a nonmatching button shows no preview");
+  const refreshBefore = await page.evaluate(`document.getElementById("refresh-count").textContent`);
+  const refreshPoint = await centerOf(page, `document.getElementById("refresh-btn")`);
+  await hoverAt(page, refreshPoint.x, refreshPoint.y);
+  await sleep(120);
+  const unmatchedHover = await page.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    return {
+      rect: sr.querySelector(".hoverbox").style.display,
+      tooltip: sr.querySelector(".tooltip").style.display
+    };
+  })()`);
+  assert.equal(unmatchedHover.rect, "none");
+  assert.equal(unmatchedHover.tooltip, "none");
+  step("Clicking Refresh while inspecting is blocked and inspected instead");
+  await clickAt(page, refreshPoint.x, refreshPoint.y);
+  await sleep(300);
+  const refreshAfter = await page.evaluate(`document.getElementById("refresh-count").textContent`);
+  assert.equal(refreshAfter, refreshBefore, "Refresh button must not fire while inspecting");
+  const drawer3 = await page.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    const d = sr.querySelector(".drawer");
+    return { hidden: d.hidden, text: d.innerText };
+  })()`);
+  assert.equal(drawer3.hidden, false, "drawer should open for the clicked button");
+  assert.match(drawer3.text, /Refresh/);
+  assert.match(drawer3.text, /No API value matches this element/);
+
+  step("Clicking a filter while inspecting is blocked");
+  const filterPoint = await centerOf(page, `document.querySelector('.filter[data-status="shipped"]')`);
+  await clickAt(page, filterPoint.x, filterPoint.y);
+  await sleep(400);
+  const afterBlockedFilter = await page.evaluate(`({
+    rows: document.querySelectorAll("#orders-body tr[data-order-id]").length,
+    active: document.querySelector(".filter.is-active").dataset.status
+  })`);
+  assert.equal(afterBlockedFilter.rows, 6, "filter click must not change rows while inspecting");
+  assert.equal(afterBlockedFilter.active, "all", "filter click must not change active filter");
+
+  // ---------------------------------------------------------------------------
+  // 7. Screenshot: selected candidate details
+  // ---------------------------------------------------------------------------
+  step("Capturing candidate drawer screenshot");
+  await clickAt(page, namePoint.x, namePoint.y);
+  await sleep(200);
+  const shot = await page.send("Page.captureScreenshot", { format: "png" });
+  const shotPath = path.join(artifactsDir, "candidate-details.png");
+  fs.writeFileSync(shotPath, Buffer.from(shot.data, "base64"));
+  console.log("  screenshot:", shotPath);
+
+  // ---------------------------------------------------------------------------
+  // 8. Disable inspect with Escape, verify cleanup + normal page interaction + new capture
+  // ---------------------------------------------------------------------------
+  step("Pressing Escape to leave inspect mode");
+  await page.send("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    key: "Escape",
+    code: "Escape",
+    windowsVirtualKeyCode: 27,
+    nativeVirtualKeyCode: 27
+  });
+  await page.send("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key: "Escape",
+    code: "Escape",
+    windowsVirtualKeyCode: 27,
+    nativeVirtualKeyCode: 27
+  });
+  await waitFor("inspect mode disabled by Escape", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.inspectEnabled === false;
+  }, 4000);
+  const hostGone = await page.evaluate(`document.querySelector("#avm-host") === null`);
+  assert.equal(hostGone, true, "overlay host should be removed when inspect mode ends");
+
+  step("Clicking Shipped filter after disabling inspect");
+  const filterPoint2 = await centerOf(page, `document.querySelector('.filter[data-status="shipped"]')`);
+  await clickAt(page, filterPoint2.x, filterPoint2.y);
+  await waitFor("filtered orders to render", async () => {
+    const rows = await page.evaluate(`document.querySelectorAll("#orders-body tr[data-order-id]").length`);
+    return rows === 3;
+  }, 5000);
+  const state2 = await waitFor("shipped orders capture", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.captures.some((c) => c.url.includes("/api/orders?status=shipped")) ? state : null;
+  }, 5000);
+  assert.equal(state2.captures.length, 6);
+  console.log("  captured after filter:", state2.captures.length);
+
+  const badgeBefore = await waitFor("badge to show capture count", async () => {
+    const text = await sw.evaluate(`chrome.action.getBadgeText({ tabId: ${demoTabId} })`);
+    return text === "6" ? text : null;
+  }, 4000);
+  assert.equal(badgeBefore, "6");
+
+  // ---------------------------------------------------------------------------
+  // 9. Popup: list captures, toggle inspect, clear captures
+  // ---------------------------------------------------------------------------
+  step("Opening popup page in an unfocused window");
+  const popupUrl = "chrome-extension://" + extensionId + "/src/popup.html";
+  await sw.evaluate(`chrome.windows.create({ url: ${JSON.stringify(popupUrl)}, type: "popup", width: 420, height: 680, focused: false, left: 40, top: 40 }).then((w) => w.id)`);
+  const popupTarget = await waitFor("popup target", async () => {
+    const list = await listTargets(cdpPort);
+    return list.find((target) => target.type === "page" && String(target.url).startsWith(popupUrl));
+  }, 8000);
+  popup = await new CDP(popupTarget.webSocketDebuggerUrl, "popup").connect();
+  await popup.send("Page.enable");
+  await popup.send("Runtime.enable");
+
+  const popupConnected = await waitFor("popup to show captures", async () => {
+    const info = await popup.evaluate(`({
+      captures: document.getElementById("stat-captures").textContent,
+      status: document.getElementById("status").hidden ? "" : document.getElementById("status").textContent,
+      items: document.querySelectorAll("#list .cap").length
+    })`);
+    return info.items > 0 ? info : null;
+  }, 5000).catch(() => null);
+
+  if (!popupConnected) {
+    // Headless window focus is unreliable; pin the popup's active-tab lookup to the demo tab for this test only.
+    step("Pinning popup tab lookup via CDP (headless lastFocusedWindow fallback)");
+    const before = await popup.evaluate(`({ status: document.getElementById("status").hidden ? "" : document.getElementById("status").textContent })`);
+    console.log("  popup state before fallback:", JSON.stringify(before));
+    await popup.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        if (!globalThis.chrome || !chrome.tabs) return;
+        const tabId = ${demoTabId};
+        const realSend = chrome.tabs.sendMessage.bind(chrome.tabs);
+        chrome.tabs.query = async () => [{ id: tabId }];
+        chrome.tabs.sendMessage = (id, msg) => realSend(tabId, msg);
+      })();`
+    });
+    await popup.send("Page.reload");
+    await waitFor("popup reload", async () => (await popup.evaluate(`document.readyState === "complete" && !!document.getElementById("inspect-toggle")`)));
+  }
+
+  const popupInfo = await waitFor("popup to show 6 responses", async () => {
+    const info = await popup.evaluate(`({
+      captures: document.getElementById("stat-captures").textContent,
+      values: document.getElementById("stat-values").textContent,
+      items: document.querySelectorAll("#list .cap").length,
+      status: document.getElementById("status").hidden ? "" : document.getElementById("status").textContent,
+      empty: document.getElementById("empty").hidden ? "" : document.getElementById("empty").textContent,
+      toggleDisabled: document.getElementById("inspect-toggle").disabled,
+      title: document.querySelector(".inspect-title").textContent,
+      description: document.querySelector(".inspect-desc").textContent
+    })`);
+    return info.items === 6 ? info : null;
+  }, 8000);
+  assert.equal(popupInfo.captures, "6");
+  assert.equal(popupInfo.status, "");
+  assert.equal(popupInfo.toggleDisabled, false);
+  assert.equal(popupInfo.title, "Select mode");
+  assert.match(popupInfo.description, /Hover a value to preview its API match/);
+  assert.ok(Number(popupInfo.values) > 50, "expected indexed values > 50, got " + popupInfo.values);
+  const popupShot = await popup.send("Page.captureScreenshot", { format: "png" });
+  const popupShotPath = path.join(artifactsDir, "popup.png");
+  fs.writeFileSync(popupShotPath, Buffer.from(popupShot.data, "base64"));
+  console.log("  screenshot:", popupShotPath);
+  console.log("  popup:", popupInfo.captures, "responses,", popupInfo.values, "values");
+
+  step("Toggling inspect ON from the popup");
+  const togglePoint = await centerOf(popup, `document.getElementById("inspect-toggle")`);
+  await clickAt(popup, togglePoint.x, togglePoint.y);
+  await waitFor("inspect enabled via popup", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.inspectEnabled === true;
+  }, 5000);
+  const popupToggled = await waitFor("popup toggle reflected", async () => {
+    const checked = await popup.evaluate(`document.getElementById("inspect-toggle").getAttribute("aria-checked")`);
+    return checked === "true";
+  }, 4000);
+  assert.equal(popupToggled, true);
+  const hostAfterPopup = await page.evaluate(`!!document.querySelector("#avm-host")`);
+  assert.equal(hostAfterPopup, true, "overlay should appear after popup toggle");
+
+  step("Toggling inspect OFF from the popup");
+  await clickAt(popup, togglePoint.x, togglePoint.y);
+  await waitFor("inspect disabled via popup", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.inspectEnabled === false;
+  }, 5000);
+  const hostAfterOff = await page.evaluate(`document.querySelector("#avm-host") === null`);
+  assert.equal(hostAfterOff, true, "overlay should be removed after popup toggle off");
+
+  step("Clearing captures from the popup");
+  const clearPoint = await centerOf(popup, `document.getElementById("clear-btn")`);
+  await clickAt(popup, clearPoint.x, clearPoint.y);
+  await waitFor("captures cleared", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.captures.length === 0;
+  }, 5000);
+  const popupAfterClear = await waitFor("popup empty state", async () => {
+    const info = await popup.evaluate(`({
+      captures: document.getElementById("stat-captures").textContent,
+      emptyHidden: document.getElementById("empty").hidden,
+      emptyText: document.getElementById("empty").textContent
+    })`);
+    return info.captures === "0" && info.emptyHidden === false ? info : null;
+  }, 5000);
+  assert.match(popupAfterClear.emptyText, /No JSON API responses captured yet/);
+
+  step("Badge count check via service worker");
+  const badge = await sw.evaluate(`chrome.action.getBadgeText({ tabId: ${demoTabId} })`);
+  assert.equal(badge, "", "badge should be empty after clearing captures");
+
+  console.log("\nE2E PASSED");
+} catch (error) {
+  console.error("\nE2E FAILED:", error && error.stack ? error.stack : error);
+  if (chromeStderr.trim()) {
+    console.error("\n--- chrome stderr (tail) ---\n" + chromeStderr.trim().split("\n").slice(-25).join("\n"));
+  }
+  process.exitCode = 1;
+} finally {
+  cleanup();
+}

@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Northwind Ops · API Value Mapper demo</title>
+    <link rel="stylesheet" href="/demo.css" />
+  </head>
+  <body>
+    <div class="announce" id="announce" hidden>
+      <span class="announce-dot"></span>
+      <span id="announce-title"></span>
+      <span class="announce-code">Use code <strong id="announce-code"></strong></span>
+    </div>
+
+    <div class="page">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">N</span>
+          <div>
+            <div class="brand-name">Northwind Ops</div>
+            <div class="brand-sub">Support dashboard</div>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <button class="icon-btn" id="refresh-btn" type="button" title="Refresh dashboard data">
+            Refresh data
+          </button>
+          <div class="refresh-note">Refreshes: <span id="refresh-count">0</span></div>
+          <div class="user-chip">
+            <span class="avatar" id="user-initials">…</span>
+            <div class="user-meta">
+              <span class="user-name" id="user-name">Loading…</span>
+              <span class="user-email" id="user-email"></span>
+            </div>
+            <span class="bell" title="Notifications">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8" />
+                <path d="M13.7 21a2 2 0 0 1-3.4 0" />
+              </svg>
+              <span class="bell-count" id="notif-count">0</span>
+            </span>
+          </div>
+        </div>
+      </header>
+
+      <section class="stats" aria-label="Support stats">
+        <article class="stat-card">
+          <span class="stat-label">Open tickets</span>
+          <span class="stat-value" id="stat-open">–</span>
+          <span class="stat-hint">Awaiting first reply</span>
+        </article>
+        <article class="stat-card">
+          <span class="stat-label">Resolved this week</span>
+          <span class="stat-value" id="stat-resolved">–</span>
+          <span class="stat-hint">Across all channels</span>
+        </article>
+        <article class="stat-card">
+          <span class="stat-label">Avg first response</span>
+          <span class="stat-value" id="stat-response">–</span>
+          <span class="stat-hint">Last 7 days</span>
+        </article>
+      </section>
+
+      <div class="grid">
+        <section class="card orders-card" aria-label="Orders">
+          <div class="card-head">
+            <div>
+              <h2>Orders</h2>
+              <p class="card-sub">Fetched from <code>/api/orders</code></p>
+            </div>
+            <div class="filters" role="group" aria-label="Filter orders">
+              <button class="filter is-active" data-status="all" type="button">All</button>
+              <button class="filter" data-status="pending" type="button">Pending</button>
+              <button class="filter" data-status="shipped" type="button">Shipped</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Order</th>
+                  <th>Customer</th>
+                  <th>Status</th>
+                  <th class="num">Items</th>
+                  <th class="num">Total</th>
+                </tr>
+              </thead>
+              <tbody id="orders-body">
+                <tr>
+                  <td colspan="5" class="loading">Loading orders…</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="card-foot" id="orders-summary">Loading summary…</div>
+        </section>
+
+        <aside class="side">
+          <section class="card" aria-label="Featured product">
+            <div class="card-head">
+              <div>
+                <h2>Featured product</h2>
+                <p class="card-sub">GraphQL · <code>ProductDetails</code></p>
+              </div>
+              <span class="pill" id="product-stock">–</span>
+            </div>
+            <div class="product">
+              <div class="product-art" aria-hidden="true">◒</div>
+              <div class="product-info">
+                <div class="product-name" id="product-name">Loading…</div>
+                <div class="product-sku" id="product-sku"></div>
+                <div class="product-price" id="product-price"></div>
+                <div class="product-rating" id="product-rating"></div>
+              </div>
+            </div>
+          </section>
+
+          <section class="card" aria-label="On-call team">
+            <div class="card-head">
+              <div>
+                <h2>On-call team</h2>
+                <p class="card-sub">XMLHttpRequest · <code>/api/team</code></p>
+              </div>
+            </div>
+            <dl class="team">
+              <div>
+                <dt>Lead</dt>
+                <dd id="team-lead">Loading…</dd>
+              </div>
+              <div>
+                <dt>Members</dt>
+                <dd id="team-members">–</dd>
+              </div>
+              <div>
+                <dt>Timezone</dt>
+                <dd id="team-timezone">–</dd>
+              </div>
+            </dl>
+          </section>
+
+          <p class="demo-hint">
+            Install the <strong>API Value Mapper</strong> extension, open this dashboard, then click the extension
+            icon and turn on <em>Inspect this page</em>.
+          </p>
+        </aside>
+      </div>
+    </div>
+
+    <script src="/demo.js"></script>
+  </body>
+</html>

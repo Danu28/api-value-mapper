@@ -1,0 +1,283 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const AVM = require("../src/matcher.js");
+
+function capture(id, json, options = {}) {
+  const cap = {
+    id,
+    method: options.method || "GET",
+    url: options.url || "/api/" + id,
+    status: options.status || 200,
+    time: options.time == null ? 1000 : options.time,
+    operationName: options.operationName || null,
+    json
+  };
+  cap.index = AVM.buildIndex(json);
+  return cap;
+}
+
+function search(captures, text, options) {
+  return AVM.findMatches(text, AVM.createSearchIndex(captures), options);
+}
+
+test("flattenJson builds readable paths for nested objects, arrays and special keys", () => {
+  const flat = AVM.flattenJson({
+    user: { name: "Maya", "display-name": "M" },
+    items: [{ sku: "A-1", qty: 2 }],
+    active: true,
+    empty: null
+  });
+  assert.deepEqual(
+    flat.map((leaf) => leaf.path),
+    ["user.name", 'user["display-name"]', "items[0].sku", "items[0].qty", "active"]
+  );
+  assert.deepEqual(flat.find((leaf) => leaf.path === "items[0].qty"), {
+    path: "items[0].qty",
+    value: "2",
+    type: "number"
+  });
+});
+
+test("flattenJson handles root arrays, cycles, leaf limits and long strings", () => {
+  assert.equal(AVM.flattenJson([{ id: "ORD-1" }])[0].path, "[0].id");
+
+  const cyclic = { name: "loop" };
+  cyclic.self = cyclic;
+  assert.deepEqual(
+    AVM.flattenJson(cyclic).map((leaf) => leaf.path),
+    ["name"]
+  );
+
+  assert.equal(AVM.flattenJson({ tags: [1, 2, 3, 4, 5] }, { maxLeaves: 3 }).length, 3);
+  assert.equal(AVM.flattenJson({ ok: "x".repeat(300) }).length, 1);
+  assert.equal(AVM.flattenJson({ long: "x".repeat(301) }).length, 0);
+});
+
+test("buildIndex counts matchable values and skips noise and booleans", () => {
+  const index = AVM.buildIndex({
+    name: "Maya Chen",
+    count: 42,
+    flag: true,
+    empty: "N/A",
+    cancel: "true",
+    blank: "",
+    items: ["a"]
+  });
+  assert.equal(index.valueCount, 3); // name, count, items[0] (single-char values are inspect-only)
+  assert.equal(index.exact.has("Maya Chen"), true);
+  assert.equal(index.exact.has("N/A"), false);
+  assert.equal(index.exact.has("true"), false);
+  assert.equal(index.numeric.get("42")[0].path, "count");
+});
+
+test("exact value match returns URL, path and capture metadata", () => {
+  const cap = capture(
+    "c1",
+    { data: { user: { name: "Maya Chen", email: "maya.chen@example.com" }, count: 3 } },
+    { method: "POST", url: "https://api.example.com/api/users", status: 201, operationName: "GetUser" }
+  );
+  const results = search([cap], "Maya Chen");
+  assert.equal(results.length, 1);
+  assert.equal(results[0].path, "data.user.name");
+  assert.equal(results[0].value, "Maya Chen");
+  assert.equal(results[0].matchType, "exact");
+  assert.equal(results[0].captureId, "c1");
+  assert.equal(results[0].method, "POST");
+  assert.equal(results[0].url, "https://api.example.com/api/users");
+  assert.equal(results[0].status, 201);
+  assert.equal(results[0].operationName, "GetUser");
+});
+
+test("case-insensitive fallback runs only when exact lookup misses", () => {
+  const cap = capture("c1", { status: "Active" });
+  const exact = search([cap], "Active");
+  assert.equal(exact[0].matchType, "exact");
+  const ci = search([cap], "ACTIVE");
+  assert.equal(ci.length, 1);
+  assert.equal(ci[0].matchType, "case");
+  assert.equal(ci[0].value, "Active");
+});
+
+test("multi-word substring matching finds values inside longer labels", () => {
+  const cap = capture("c1", { user: { name: "Maya Chen" } });
+  const results = search([cap], "Hello Maya Chen!");
+  assert.equal(results.length, 1);
+  assert.equal(results[0].matchType, "substring");
+  assert.equal(results[0].matchedText, "Maya Chen");
+  assert.equal(results[0].path, "user.name");
+});
+
+test("formatted currency numbers match numeric values and numeric strings", () => {
+  const cap = capture("c1", {
+    data: { orders: [{ total: 1249.5, count: 12 }], summary: { revenue: 4372.49 }, priceText: "129.99" }
+  });
+  const total = search([cap], "$1,249.50");
+  assert.equal(total[0].path, "data.orders[0].total");
+  assert.equal(total[0].matchType, "numeric");
+  assert.equal(total[0].value, "1249.5");
+
+  const revenue = search([cap], "$4,372.49");
+  assert.equal(revenue[0].path, "data.summary.revenue");
+
+  const priceText = search([cap], "Price: $129.99");
+  assert.ok(priceText.some((r) => r.path === "data.priceText" && r.matchType === "numeric"));
+
+  const plainNumber = search([cap], "12");
+  assert.equal(plainNumber[0].path, "data.orders[0].count");
+  assert.equal(plainNumber[0].matchType, "exact");
+});
+
+
+test("hover tokens match partial words and slash-delimited currency in composite values", () => {
+  const cap = capture("c1", { plan: "Price is $1.99/month for 10 pages/month" });
+
+  const price = search([cap], "$1.99");
+  assert.ok(price.some((match) => match.path === "plan" && match.matchType === "numeric"));
+
+  const fullPricePhrase = search([cap], "$1.99/month for 10 pages/month");
+  assert.ok(
+    fullPricePhrase.some((match) => match.path === "plan" && match.matchType === "numeric" && match.matchedText === "1.99")
+  );
+
+  const month = search([cap], "month");
+  assert.ok(month.some((match) => match.path === "plan" && match.matchType === "substring" && match.matchedText === "month"));
+});
+test("numeric fallback ignores date and time fragments", () => {
+  const cap = capture("c1", { year: 2026, day: 27, month: 12, hour: 30 });
+  assert.deepEqual(search([cap], "12/27/2026"), []);
+  assert.deepEqual(search([cap], "12:30"), []);
+});
+
+test("newest capture wins and duplicates in the same capture are both reported", () => {
+  const older = capture("c1", { name: "Maya Chen" }, { time: 100 });
+  const newer = capture("c2", { name: "Maya Chen" }, { time: 200 });
+  const ordered = search([older, newer], "Maya Chen");
+  assert.equal(ordered.length, 2);
+  assert.equal(ordered[0].captureId, "c2");
+
+  const dup = capture("c3", { a: { name: "Maya Chen" }, b: { name: "Maya Chen" } });
+  const both = search([dup], "Maya Chen");
+  assert.deepEqual(
+    both.map((r) => r.path).sort(),
+    ["a.name", "b.name"]
+  );
+});
+
+test("same capture and path is deduplicated, keeping the strongest match type", () => {
+  const cap = capture("c1", { total: 129.99 });
+  const plain = search([cap], "129.99");
+  assert.equal(plain.length, 1);
+  assert.equal(plain[0].matchType, "exact");
+  const formatted = search([cap], "$129.99");
+  assert.equal(formatted.length, 1);
+  assert.equal(formatted[0].matchType, "numeric");
+});
+
+test("annotate mode skips short/noisy matches that inspect mode reports", () => {
+  const cap = capture("c1", { status: "ok", code: "abc", flag: "true", word: "abcd" });
+  assert.equal(search([cap], "ok", { mode: "annotate" }).length, 0);
+  assert.equal(search([cap], "ok", { mode: "inspect" }).length, 1);
+  assert.equal(search([cap], "true", { mode: "inspect" }).length, 0);
+
+  // "abc" is too short to be flagged inside a longer label while annotating.
+  assert.equal(search([cap], "xx abc yy", { mode: "annotate" }).length, 0);
+  assert.equal(search([cap], "xx abc yy", { mode: "inspect" })[0].path, "code");
+
+  // Four-character fragments are allowed.
+  assert.equal(search([cap], "xx abcd yy", { mode: "annotate" })[0].path, "word");
+});
+
+test("maxResults, maxTextLength and missing index are respected", () => {
+  const cap = capture("c1", { list: ["Maya Chen", "Maya Chen", "Maya Chen"] });
+  assert.equal(search([cap], "Maya Chen", { maxResults: 2 }).length, 2);
+  assert.deepEqual(search([cap], "x".repeat(601)), []);
+  assert.equal(AVM.findMatches("Maya Chen", null).length, 0);
+});
+
+test("context scores prefer matching origin, response path and request route", () => {
+  const app = capture(
+    "app",
+    { data: { orders: [{ total: 1249.5 }] } },
+    { url: "https://shop.example.test/api/orders/1249.5?status=shipped" }
+  );
+  const vendor = capture(
+    "vendor",
+    { analytics: { value: 1249.5 } },
+    { url: "https://metrics.example.test/events?payload=1249.5" }
+  );
+  const matches = search([vendor, app], "$1,249.50", { mode: "inspect" });
+  const ranked = AVM.rankMatches(matches, {
+    pageUrl: "https://shop.example.test/orders",
+    contextText: "order total status",
+    visibleText: "$1,249.50"
+  });
+
+  assert.equal(ranked[0].captureId, "app");
+  assert.ok(ranked[0].score > ranked[1].score);
+  assert.ok(ranked[0].score <= 100);
+  assert.deepEqual(
+    ranked[0].scoreSignals.map((signal) => signal.label),
+    [
+      "Same page origin",
+      "Response key aligns with UI context",
+      "Other response path keys align with UI context",
+      "Request route aligns with UI context",
+      "Query parameter name aligns with UI context",
+      "Request URL contains the matched value"
+    ]
+  );
+});
+
+test("match tier score bands cannot be overturned by URL context", () => {
+  const ranked = AVM.rankMatches(
+    [
+      {
+        captureId: "vendor",
+        matchType: "exact",
+        tier: 0,
+        path: "other.value",
+        value: "42",
+        matchedText: "42",
+        url: "https://metrics.example.test/events",
+        time: 1
+      },
+      {
+        captureId: "app",
+        matchType: "numeric",
+        tier: 3,
+        path: "data.orders[0].id",
+        value: "42",
+        matchedText: "42",
+        url: "https://shop.example.test/api/orders/42?orderId=42",
+        time: 99
+      }
+    ],
+    { pageUrl: "https://shop.example.test/orders", contextText: "order id", visibleText: "42" }
+  );
+
+  assert.equal(ranked[0].captureId, "vendor");
+  assert.ok(ranked[0].score >= 76);
+  assert.ok(ranked[1].score <= 25);
+});
+
+test("sensitive and tracking query parameters do not affect contextual scores", () => {
+  const context = { pageUrl: "https://app.example.test/", contextText: "token secret", visibleText: "Maya" };
+  const base = {
+    matchType: "exact",
+    tier: 0,
+    path: "payload.value",
+    value: "Maya",
+    matchedText: "Maya"
+  };
+  const plain = AVM.rankMatches([{ ...base, url: "https://metrics.example.test/event" }], context)[0];
+  const noisy = AVM.rankMatches(
+    [{ ...base, url: "https://metrics.example.test/event?access_token=secret&utm_source=secret" }],
+    context
+  )[0];
+
+  assert.equal(noisy.score, plain.score);
+  assert.doesNotMatch(JSON.stringify(noisy.scoreSignals), /secret|token/i);
+});

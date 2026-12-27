@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>API Value Mapper</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="head">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">⇄</span>
+        <div>
+          <h1>API Value Mapper</h1>
+          <p>Trace page values to API responses</p>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <button id="inspect-toggle" class="inspect-card" type="button" role="switch" aria-checked="false" disabled>
+        <span class="toggle-track" aria-hidden="true"><span class="toggle-knob"></span></span>
+        <span class="inspect-copy">
+          <span class="inspect-title">Select mode</span>
+          <span class="inspect-desc" id="inspect-desc">Hover a value to preview its API match, then click to open details. Page actions are blocked while active.</span>
+        </span>
+      </button>
+
+      <section id="status" class="status" hidden></section>
+
+      <section class="stats" aria-label="Capture summary">
+        <div class="stat">
+          <span class="stat-value" id="stat-captures">0</span>
+          <span class="stat-label">responses</span>
+        </div>
+        <div class="stat">
+          <span class="stat-value" id="stat-values">0</span>
+          <span class="stat-label">indexed values</span>
+        </div>
+      </section>
+
+      <section class="list-head" id="list-head" hidden>
+        <h2>Captured responses</h2>
+        <button id="clear-btn" class="link-btn" type="button">Clear</button>
+      </section>
+
+      <ul id="list" class="list"></ul>
+      <p id="empty" class="empty" hidden></p>
+    </main>
+
+    <footer class="foot">
+      Indexes JSON responses from <code>fetch</code> / <code>XMLHttpRequest</code> in the top frame.
+    </footer>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

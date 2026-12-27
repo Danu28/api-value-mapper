@@ -1,0 +1,96 @@
+# API Value Mapper
+
+A Chrome/Edge (Manifest V3) extension for testers: activate **Select mode**, hover a page value to preview its API match, then click to see **which response and JSON path produced it**.
+
+Select mode checks the word or number under the pointer inside its hovered element. A matching token gets a tight preview rectangle and tooltip; clicking opens candidates for that same token. Page actions stay blocked while Select mode is active.
+
+## Features
+
+- Captures JSON responses from `fetch` and `XMLHttpRequest` (including GraphQL `operationName` from the request body).
+- Matches page text and input values against every leaf value of every captured response:
+  - exact strings and numbers (`Maya Chen`, `ORD-1042`)
+  - case-insensitive fallback (`active` → `Active`)
+  - multi-word fragments inside labels (`Hello Maya Chen!` → `Maya Chen`)
+  - formatted numbers (`$1,249.50` → `1249.5` / `"129.99"`)
+- Hover preview in an isolated Shadow DOM: a rectangle appears around the hovered word or number token only when it has a match; the tooltip shows the matched page text, API value, request, JSON path, match type, and score.
+- Match details explain exact, case-insensitive, partial-text, and formatted-number matches, and show matched page text beside the API value. Each candidate has an explainable 1–100 heuristic score; match type sets a non-overlapping score band, then same-origin, response-key/path, route, and safe query context add points. This score ranks candidates; it is not a probability.
+- When several responses or paths match, candidates are ranked strongest-first with their score signals and evidence side by side. Sensitive and tracking query parameters are ignored for scoring; cross-origin responses are not automatically treated as unrelated.
+- **Select mode** is the single interaction mode: hover to preview a match, click to open details. It does not scan or mark the whole page. Page click actions remain blocked; `Esc` or **Stop** exits inspect mode.
+- Popup lists captured responses with status/time/value counts, toggles inspect mode, and clears captures. Toolbar badge shows the number of captured responses in the tab.
+- Everything stays local to the page; no data leaves the browser.
+
+## Quick start
+
+1. Load the extension: open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and pick this folder.
+2. Start the demo app:
+
+   ```bash
+   npm run demo
+   # → http://127.0.0.1:4173
+   ```
+
+3. Open the demo, click the extension icon, and turn on **Inspect this page**.
+4. Hover `$1,249.50` in the Orders table. Confirm the preview rectangle and tooltip, then click to open its response and JSON path.
+
+   For example, the drawer shows:
+
+   ```
+   GET /api/orders?status=all   200
+   data.orders[0].total
+   = 1249.5
+   matched "1,249.50" · formatted number match
+   ```
+
+The demo exercises five data sources: `fetch` JSON, filtered `fetch` via query string, GraphQL `POST` (`ProductDetails`), `XMLHttpRequest` with `responseType = "json"`, and `XMLHttpRequest` with a text response.
+
+## How matching works
+
+1. `src/injected.js` runs in the page's main world at `document_start` and wraps `fetch` / `XMLHttpRequest` (responses are cloned/observed; page behavior is unchanged). JSON bodies up to 600 KB are posted to the isolated content script via `window.postMessage`.
+2. `src/content.js` stores up to 150 captures per document and indexes every leaf with `src/matcher.js` (`data.orders[2].customer.name` style paths).
+3. Select mode extracts the word or currency/number token under the pointer and matches that partial text against captured values (including words and numbers inside composite JSON strings). It draws the rectangle around that token, not the entire text node. Clicking uses the same token and opens the scored candidate drawer. Match ordering uses match type first (exact → case-insensitive → fragment → formatted number), then a 1–100 heuristic score from page-origin, UI-label/JSON-path, route, and non-sensitive query alignment; ties prefer longer API values and newer captures. The score is a ranking aid, not a probability.
+4. `src/background.js` only maintains the toolbar badge; the popup talks to the active tab's content script directly.
+
+## Limitations
+
+- JSON only. HTML, plain text, XML, binary, NDJSON and SSE responses are ignored, as are JSON bodies larger than 600 KB.
+- Top frame only (`all_frames: false`): responses and values inside iframes are not captured or mapped, and clicks inside an iframe reach the page normally while inspecting. Request bodies are only read when passed as strings, so `fetch(new Request(..., { body }))` won't expose a GraphQL operation name.
+- Values must appear literally (or as a formatted number) in the JSON. Derived strings (`3 days ago`, converted currencies, masked card numbers) won't match and therefore get no hover preview.
+- Identical values in multiple responses/paths produce multiple candidates. The drawer orders them by heuristic score; longer API values and newer captures break ties.
+- Captures live in the page's content script, so a full reload resets them. Tabs opened before installing/reloading the extension need a reload before the popup can attach.
+- Select mode blocks page mouse actions and `Esc` so clicks cannot activate the page underneath. It evaluates only the hovered element, so large pages do not need a full-page scan. Disable Select mode to interact normally.
+
+## Tests
+
+No npm dependencies; Node 22+ (uses global `fetch` and `WebSocket`).
+
+```bash
+npm test           # matcher unit tests (paths, exact/case/fragment/numeric matching, noise filters)
+npm run test:e2e   # demo server + real browser with the extension loaded, driven over CDP
+```
+
+test:e2e verifies fetch/XHR/GraphQL capture, partial word and slash-delimited price hover, tight token rectangles, click-through to ranked candidates, unmatched-hover behavior, click blocking, popup guidance, `Esc` exit, post-inspect page interaction + new capture, badge count, and popup capture controls. Screenshots are written to `test/artifacts/`.
+
+Branded Chrome 137+ ignores the `--load-extension` command-line flag used by the E2E harness. The script prefers Edge/Chromium, or point it at Chrome for Testing / Chromium:
+
+```bash
+CHROME_PATH="/path/to/chrome-for-testing" npm run test:e2e
+```
+
+## Project layout
+
+```
+manifest.json        MV3 manifest (MAIN-world interceptor + isolated content script, popup, badge worker)
+src/
+  injected.js        MAIN-world fetch/XHR wrappers (page context)
+  matcher.js         JSON flattening, value index, matching/ranking (shared with unit tests)
+  content.js         capture store, overlay marks, hover tooltip, drawer, popup messaging
+  background.js      toolbar badge
+  popup.html/.css/.js  capture list, inspect toggle, clear
+icons/               generated PNG icons
+demo/
+  server.mjs         zero-dependency mock API + static server
+  index.html/.css/.js  dashboard demo exercising fetch, XHR, GraphQL
+test/
+  matcher.test.mjs   node:test unit tests
+  e2e.mjs            CDP end-to-end test
+```
