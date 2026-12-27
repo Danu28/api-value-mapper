@@ -16,6 +16,10 @@
 
   const SOURCE = "api-value-mapper";
   const MAX_CAPTURES = 150;
+  const MAX_MARKS = 250;
+  const MAX_CANDIDATES = 900;
+  const MAX_VISITED_TEXT_NODES = 12000;
+  const MAX_FIELDS = 2000;
   const DRAWER_MATCH_LIMIT = 20;
   const PALETTE = [
     "#2563eb",
@@ -133,7 +137,10 @@
     searchDirty = true;
     elementMatchCache = new WeakMap();
     notifyBadge();
-    if (inspectOn) clearPendingHover();
+    if (inspectOn) {
+      clearPendingHover();
+      if (autoMarksOn) scheduleRescan(180);
+    }
   }
 
   window.addEventListener("message", (event) => {
@@ -159,6 +166,11 @@
   let manualTextSelectOn = false;
   let selectionDragOn = false;
   let selectionRaf = 0;
+  let autoMarksOn = false;
+  let marks = [];
+  let observer = null;
+  let rescanTimer = 0;
+  let layoutRaf = 0;
   let host = null;
   let shadow = null;
   let ui = null;
@@ -279,6 +291,20 @@
 button { font: inherit; color: inherit; cursor: pointer; }
 code, pre { font-family: var(--mono); }
 .layer { position: fixed; inset: 0; pointer-events: none; z-index: 0; }
+.mark {
+  position: fixed; top: 0; left: 0; display: none;
+  border: 1.5px solid var(--c); border-radius: 4px;
+  background: color-mix(in srgb, var(--c) 8%, transparent);
+  pointer-events: none;
+}
+.badge {
+  position: fixed; top: 0; left: 0; display: none;
+  transform: translateX(-100%); max-width: 150px; padding: 1px 6px;
+  border-radius: 999px; background: var(--c); color: #fff;
+  font: 600 10px/1.5 var(--sans); white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; pointer-events: none;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+}
 .hoverbox {
   position: fixed; top: 0; left: 0; display: none;
   border: 2px solid var(--c, var(--accent)); border-radius: 4px;
@@ -340,7 +366,12 @@ code, pre { font-family: var(--mono); }
   border-radius: 999px; font-size: 11px; font-weight: 600;
 }
 .banner-text-select[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
-.banner-text-select:hover { background: var(--border); }
+.banner-text-select:hover, .banner-marks:hover { background: var(--border); }
+.banner-marks {
+  border: 1px solid var(--border); background: var(--surface); padding: 3px 9px;
+  border-radius: 999px; font-size: 11px; font-weight: 600;
+}
+.banner-marks[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .banner-stop {
   border: 0; background: var(--surface); padding: 3px 9px; border-radius: 999px;
   font-size: 11px; font-weight: 600; display: inline-flex; align-items: center; gap: 5px;
@@ -536,11 +567,16 @@ code, pre { font-family: var(--mono); }
     bannerTextSelect.type = "button";
     bannerTextSelect.setAttribute("aria-pressed", "false");
     bannerTextSelect.addEventListener("click", toggleManualTextSelect);
+    const bannerMarks = h("button", "banner-marks", "Auto marks: Off");
+    bannerMarks.type = "button";
+    bannerMarks.title = "Toggle page-wide match outlines";
+    bannerMarks.setAttribute("aria-pressed", "false");
+    bannerMarks.addEventListener("click", toggleAutoMarks);
     const bannerStop = h("button", "banner-stop");
     bannerStop.type = "button";
     bannerStop.append(document.createTextNode("Stop"), h("kbd", null, "Esc"));
     bannerStop.addEventListener("click", disableInspect);
-    banner.append(bannerDot, bannerText, bannerTextSelect, bannerStop);
+    banner.append(bannerDot, bannerText, bannerTextSelect, bannerMarks, bannerStop);
 
     const drawer = h("aside", "drawer");
     drawer.hidden = true;
@@ -564,6 +600,7 @@ code, pre { font-family: var(--mono); }
       banner,
       bannerText,
       bannerTextSelect,
+      bannerMarks,
       drawer
     };
     updateBanner();
@@ -580,6 +617,159 @@ code, pre { font-family: var(--mono); }
     updateBanner();
   }
 
+  function toggleAutoMarks() {
+    if (!inspectOn || !ui) return;
+    autoMarksOn = !autoMarksOn;
+    if (autoMarksOn) {
+      startMarkObserver();
+      scanPage();
+    } else {
+      stopMarkObserver();
+      clearMarks();
+    }
+    updateBanner();
+  }
+
+  function clearMarks() {
+    for (const mark of marks) {
+      mark.box.remove();
+      mark.badge.remove();
+    }
+    marks = [];
+    if (ui) hideHover();
+  }
+
+  function pathLabel(path) {
+    if (!path) return "value";
+    const parts = String(path).split(".");
+    const label = (parts[parts.length - 1] || "value").split("[")[0] || "value";
+    return truncate(label, 20);
+  }
+
+  function createMark(el, match) {
+    const color = colorForCapture(match.captureId);
+    const box = h("div", "mark");
+    const badge = h("div", "badge", pathLabel(match.path));
+    box.style.setProperty("--c", color);
+    badge.style.setProperty("--c", color);
+    ui.layer.insertBefore(box, ui.hoverBox);
+    ui.layer.insertBefore(badge, ui.hoverBox);
+    const mark = { el, match, box, badge, color };
+    marks.push(mark);
+    layoutMark(mark);
+  }
+
+  function layoutMark(mark) {
+    if (!isVisibleElement(mark.el)) {
+      mark.box.style.display = "none";
+      mark.badge.style.display = "none";
+      return;
+    }
+    const rect = mark.el.getBoundingClientRect();
+    mark.box.style.display = "block";
+    mark.box.style.transform = "translate(" + Math.round(rect.left) + "px, " + Math.round(rect.top) + "px)";
+    mark.box.style.width = Math.round(rect.width) + "px";
+    mark.box.style.height = Math.round(rect.height) + "px";
+    mark.badge.style.display = "block";
+    mark.badge.style.transform = "translate(" + Math.round(rect.left) + "px, " + Math.round(rect.top) + "px) translateX(-100%)";
+  }
+
+  function layoutMarks() {
+    for (const mark of marks) layoutMark(mark);
+  }
+
+  function scheduleLayout() {
+    if (!autoMarksOn || layoutRaf) return;
+    layoutRaf = requestAnimationFrame(() => {
+      layoutRaf = 0;
+      layoutMarks();
+    });
+  }
+
+  function isSkippedTree(el) {
+    for (let current = el; current && current !== document.documentElement; current = current.parentElement) {
+      if (SKIP_TAGS.has(current.tagName) || current.isContentEditable || (host && current === host)) return true;
+    }
+    return false;
+  }
+
+  function scanPage() {
+    if (!inspectOn || !ui || !autoMarksOn) return;
+    clearMarks();
+    if (!captures.length) return;
+
+    const root = document.body || document.documentElement;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const bestByElement = new Map();
+    let visited = 0;
+    let candidates = 0;
+    let node;
+    while ((node = walker.nextNode()) && visited < MAX_VISITED_TEXT_NODES && candidates < MAX_CANDIDATES) {
+      visited++;
+      const el = node.parentElement;
+      if (!el || isSkippedTree(el) || !isVisibleElement(el)) continue;
+      const text = AVM.normalizeText(node.nodeValue);
+      if (!text || text.length > 400) continue;
+      candidates++;
+      const match = findMatchesForElement(el, text, "annotate").matches[0];
+      if (!match) continue;
+      const previous = bestByElement.get(el);
+      if (!previous || isBetterMatch(match, previous)) bestByElement.set(el, match);
+    }
+
+    const fields = document.querySelectorAll("input, textarea, select");
+    let fieldCount = 0;
+    for (const field of fields) {
+      if (++fieldCount > MAX_FIELDS) break;
+      if (isSkippedTree(field) || !isVisibleElement(field)) continue;
+      const values = collectElementTexts(field);
+      for (const value of values) {
+        const match = findMatchesForElement(field, value, "annotate").matches[0];
+        if (!match) continue;
+        const previous = bestByElement.get(field);
+        if (!previous || isBetterMatch(match, previous)) bestByElement.set(field, match);
+      }
+    }
+
+    for (const [el, match] of bestByElement) {
+      if (marks.length >= MAX_MARKS) break;
+      createMark(el, match);
+    }
+  }
+
+  function scheduleRescan(delay) {
+    if (!inspectOn || !autoMarksOn) return;
+    clearTimeout(rescanTimer);
+    rescanTimer = setTimeout(() => {
+      rescanTimer = 0;
+      if (inspectOn && autoMarksOn) scanPage();
+    }, delay);
+  }
+
+  function onDomMutations(mutations) {
+    if (!inspectOn || !autoMarksOn) return;
+    for (const mutation of mutations) {
+      const target = mutation.target;
+      if (host && (target === host || host.contains(target))) continue;
+      scheduleRescan(180);
+      return;
+    }
+  }
+
+  function startMarkObserver() {
+    if (!inspectOn || !autoMarksOn || observer) return;
+    observer = new MutationObserver(onDomMutations);
+    observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+  }
+
+  function stopMarkObserver() {
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+    clearTimeout(rescanTimer);
+    rescanTimer = 0;
+  }
   function updateBanner() {
     if (!ui) return;
     ui.bannerText.textContent = manualTextSelectOn
@@ -587,6 +777,8 @@ code, pre { font-family: var(--mono); }
       : "Select mode · hover a match, then click to inspect";
     ui.bannerTextSelect.textContent = manualTextSelectOn ? "Cancel" : "Select text";
     ui.bannerTextSelect.setAttribute("aria-pressed", String(manualTextSelectOn));
+    ui.bannerMarks.textContent = "Auto marks: " + (autoMarksOn ? "On" : "Off");
+    ui.bannerMarks.setAttribute("aria-pressed", String(autoMarksOn));
   }
 
   // ---------------------------------------------------------------------------
@@ -768,10 +960,12 @@ code, pre { font-family: var(--mono); }
 
   function onScroll() {
     clearPendingHover();
+    scheduleLayout();
   }
 
   function onResize() {
     clearPendingHover();
+    scheduleLayout();
   }
 
   function blockEvent(event) {
@@ -908,16 +1102,17 @@ code, pre { font-family: var(--mono); }
     return texts;
   }
 
-  function findMatchesForElement(el, textOverride) {
+  function findMatchesForElement(el, textOverride, mode) {
     const texts = textOverride === undefined ? collectElementTexts(el) : [textOverride];
     const contextText = collectElementContext(el);
+    const matchMode = mode || "inspect";
     const cached = elementMatchCache.get(el);
-    if (cached && cached.contextText === contextText && sameTextList(cached.texts, texts)) return cached.result;
+    if (cached && cached.mode === matchMode && cached.contextText === contextText && sameTextList(cached.texts, texts)) return cached.result;
 
     const index = getSearchIndex();
     const byKey = new Map();
     for (const text of texts) {
-      const rawMatches = AVM.findMatches(text, index, { mode: "inspect", maxResults: 24, maxTextLength: 600 });
+      const rawMatches = AVM.findMatches(text, index, { mode: matchMode, maxResults: 24, maxTextLength: 600 });
       const ranked = AVM.rankMatches(rawMatches, { pageUrl: location.href, contextText, visibleText: text });
       for (const match of ranked) {
         match.pageText = text;
@@ -940,7 +1135,7 @@ code, pre { font-family: var(--mono); }
       return (b.time || 0) - (a.time || 0);
     });
     const result = { texts, matches };
-    elementMatchCache.set(el, { contextText, texts, result });
+    elementMatchCache.set(el, { contextText, texts, result, mode: matchMode });
     return result;
   }
 
@@ -1216,6 +1411,7 @@ code, pre { font-family: var(--mono); }
   function enableInspect() {
     if (inspectOn) return;
     inspectOn = true;
+    autoMarksOn = false;
     ensureUi();
     attachListeners();
   }
@@ -1224,6 +1420,13 @@ code, pre { font-family: var(--mono); }
     if (!inspectOn) return;
     inspectOn = false;
     unlistenAll();
+    stopMarkObserver();
+    autoMarksOn = false;
+    clearMarks();
+    if (layoutRaf) {
+      cancelAnimationFrame(layoutRaf);
+      layoutRaf = 0;
+    }
     if (selectionRaf) {
       cancelAnimationFrame(selectionRaf);
       selectionRaf = 0;
@@ -1248,6 +1451,8 @@ code, pre { font-family: var(--mono); }
     if (inspectOn) {
       if (ui) ui.drawer.hidden = true;
       clearPendingHover();
+      if (autoMarksOn) scanPage();
+      else clearMarks();
     }
     notifyBadge();
   }

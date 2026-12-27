@@ -357,12 +357,50 @@ try {
     return {
       banner: sr.querySelector(".banner-text").textContent,
       rect: getComputedStyle(sr.querySelector(".hoverbox")).display,
-      drawerHidden: sr.querySelector(".drawer").hidden
+      drawerHidden: sr.querySelector(".drawer").hidden,
+      autoMarks: sr.querySelector(".banner-marks").getAttribute("aria-pressed"),
+      marks: sr.querySelectorAll(".mark").length
     };
   })()`);
   assert.match(mode.banner, /Select mode · hover a match/);
   assert.equal(mode.rect, "none", "preview rectangle should wait until the pointer hovers a match");
   assert.equal(mode.drawerHidden, true);
+  assert.equal(mode.autoMarks, "false", "page-wide auto marks should start off");
+  assert.equal(mode.marks, 0);
+
+  step("Turning page-wide auto marks on");
+  const markTogglePoint = await page.evaluate(`(() => {
+    const button = document.querySelector("#avm-host").shadowRoot.querySelector(".banner-marks");
+    const rect = button.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  })()`);
+  await clickAt(page, markTogglePoint.x, markTogglePoint.y);
+  const autoMarked = await waitFor("page-wide marks", async () => {
+    const state = await page.evaluate(`(() => {
+      const sr = document.querySelector("#avm-host").shadowRoot;
+      return { count: sr.querySelectorAll(".mark").length, pressed: sr.querySelector(".banner-marks").getAttribute("aria-pressed") };
+    })()`);
+    return state.count > 10 && state.pressed === "true" ? state : null;
+  }, 6000);
+  assert.ok(autoMarked.count > 10);
+  const autoMarksShot = await page.send("Page.captureScreenshot", { format: "png" });
+  fs.writeFileSync(path.join(artifactsDir, "auto-marks.png"), Buffer.from(autoMarksShot.data, "base64"));
+
+  step("Turning page-wide auto marks off");
+  const markOffPoint = await page.evaluate(`(() => {
+    const button = document.querySelector("#avm-host").shadowRoot.querySelector(".banner-marks");
+    const rect = button.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  })()`);
+  await clickAt(page, markOffPoint.x, markOffPoint.y);
+  const marksOff = await waitFor("page-wide marks cleared", async () => {
+    const state = await page.evaluate(`(() => {
+      const sr = document.querySelector("#avm-host").shadowRoot;
+      return { count: sr.querySelectorAll(".mark").length, pressed: sr.querySelector(".banner-marks").getAttribute("aria-pressed") };
+    })()`);
+    return state.count === 0 && state.pressed === "false" ? state : null;
+  }, 4000);
+  assert.equal(marksOff.count, 0);
 
   step("Hovering the first order total previews its match");
   const totalPoint = await centerOf(page, `document.querySelector('[data-testid="order-total"]')`);
