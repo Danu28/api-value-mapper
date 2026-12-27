@@ -386,6 +386,92 @@ try {
   const autoMarksShot = await page.send("Page.captureScreenshot", { format: "png" });
   fs.writeFileSync(path.join(artifactsDir, "auto-marks.png"), Buffer.from(autoMarksShot.data, "base64"));
 
+  step("Rescanning form values and visibility changes");
+  await page.evaluate(`(() => {
+    const root = document.createElement("div");
+    root.id = "avm-auto-mark-fields";
+    root.style.position = "fixed";
+    root.style.left = "16px";
+    root.style.top = "120px";
+    root.style.display = "grid";
+    root.style.gap = "4px";
+    const input = document.createElement("input");
+    input.value = "Maya Chen";
+    const textarea = document.createElement("textarea");
+    textarea.value = "Maya Chen";
+    const select = document.createElement("select");
+    const option = document.createElement("option");
+    option.value = "Maya Chen";
+    option.textContent = "Maya Chen";
+    select.append(option);
+    root.append(input, textarea, select);
+    document.body.append(root);
+  })()`);
+  const fieldMarkState = await waitFor("all form controls auto-marked", async () => {
+    const state = await page.evaluate(`(() => {
+      const sr = document.querySelector("#avm-host").shadowRoot;
+      const fields = Array.from(document.querySelectorAll("#avm-auto-mark-fields > *"));
+      const marks = Array.from(sr.querySelectorAll(".mark"));
+      return fields.map((field) => {
+        const rect = field.getBoundingClientRect();
+        const transform = "translate(" + Math.round(rect.left) + "px, " + Math.round(rect.top) + "px)";
+        return marks.some((mark) => mark.style.display === "block" && mark.style.transform === transform && mark.style.width === Math.round(rect.width) + "px");
+      });
+    })()`);
+    return state.length === 3 && state.every(Boolean) ? state : null;
+  }, 6000);
+  assert.equal(fieldMarkState.length, 3, "input, textarea and select values should be scanned");
+
+  await page.evaluate(`(() => {
+    const textarea = document.querySelector("#avm-auto-mark-fields textarea");
+    textarea.value = "unmatched textarea value";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await waitFor("textarea value rescanned", async () => {
+    const state = await page.evaluate(`(() => {
+      const sr = document.querySelector("#avm-host").shadowRoot;
+      const fields = Array.from(document.querySelectorAll("#avm-auto-mark-fields > *"));
+      const marks = Array.from(sr.querySelectorAll(".mark"));
+      return fields.map((field) => {
+        const rect = field.getBoundingClientRect();
+        const transform = "translate(" + Math.round(rect.left) + "px, " + Math.round(rect.top) + "px)";
+        return marks.some((mark) => mark.style.display === "block" && mark.style.transform === transform && mark.style.width === Math.round(rect.width) + "px");
+      });
+    })()`);
+    return state[0] && !state[1] && state[2] ? state : null;
+  }, 4000);
+
+  await page.evaluate(`(() => {
+    const input = document.querySelector("#avm-auto-mark-fields input");
+    input.style.visibility = "hidden";
+  })()`);
+  await waitFor("hidden field mark removed", async () => {
+    const state = await page.evaluate(`(() => {
+      const sr = document.querySelector("#avm-host").shadowRoot;
+      const field = document.querySelector("#avm-auto-mark-fields input");
+      const rect = field.getBoundingClientRect();
+      const transform = "translate(" + Math.round(rect.left) + "px, " + Math.round(rect.top) + "px)";
+      return Array.from(sr.querySelectorAll(".mark")).some((mark) => mark.style.display === "block" && mark.style.transform === transform && mark.style.width === Math.round(rect.width) + "px");
+    })()`);
+    return state === false ? { removed: true } : null;
+  }, 4000);
+  await page.evaluate(`(() => { document.querySelector("#avm-auto-mark-fields input").style.visibility = ""; })()`);
+  await waitFor("restored field mark reappears", async () => {
+    const state = await page.evaluate(`(() => {
+      const sr = document.querySelector("#avm-host").shadowRoot;
+      const field = document.querySelector("#avm-auto-mark-fields input");
+      const rect = field.getBoundingClientRect();
+      const transform = "translate(" + Math.round(rect.left) + "px, " + Math.round(rect.top) + "px)";
+      return Array.from(sr.querySelectorAll(".mark")).some((mark) => mark.style.display === "block" && mark.style.transform === transform && mark.style.width === Math.round(rect.width) + "px");
+    })()`);
+    return state ? state : null;
+  }, 4000);
+  await page.evaluate(`document.getElementById("avm-auto-mark-fields").remove()`);
+  await waitFor("temporary form marks cleared", async () => {
+    const count = await page.evaluate(`document.querySelector("#avm-host").shadowRoot.querySelectorAll(".mark").length`);
+    return count <= autoMarked.count ? count : null;
+  }, 4000);
+
   step("Turning page-wide auto marks off");
   const markOffPoint = await page.evaluate(`(() => {
     const button = document.querySelector("#avm-host").shadowRoot.querySelector(".banner-marks");

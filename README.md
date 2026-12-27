@@ -48,7 +48,7 @@ The demo exercises five data sources: `fetch` JSON, filtered `fetch` via query s
 
 1. `src/injected.js` runs in the page's main world at `document_start` and wraps `fetch` / `XMLHttpRequest` (responses are cloned/observed; page behavior is unchanged). JSON bodies up to 600 KB are posted to the isolated content script via `window.postMessage`.
 2. `src/content.js` stores up to 150 captures per document and indexes every leaf with `src/matcher.js` (`data.orders[2].customer.name` style paths).
-3. Select mode extracts the word or currency/number token under the pointer; **Select text** searches a manually dragged phrase. **Auto marks** optionally scans visible text and input values (up to 12,000 text nodes, 900 candidates, and 250 marks) and observes DOM text changes while enabled. All modes use the same local matcher and 1–100 heuristic score. Match ordering uses match type first (exact → case-insensitive → fragment → formatted number), then page-origin, UI-label/JSON-path, route, and non-sensitive query context. The score is a ranking aid, not a probability.
+3. Select mode extracts the word or currency/number token under the pointer; **Select text** searches a manually dragged phrase. **Auto marks** optionally scans visible text and input values (up to 12,000 text nodes, 900 candidates, and 250 marks), tracks text/visibility changes, and rescans fields on input/change while enabled. All modes use the same local matcher and 1–100 heuristic score. Match ordering uses match type first (exact → case-insensitive → fragment → formatted number), then page-origin, UI-label/JSON-path, route, and non-sensitive query context. The score is a ranking aid, not a probability.
 4. `src/background.js` only maintains the toolbar badge; the popup talks to the active tab's content script directly.
 
 ## Limitations
@@ -69,7 +69,7 @@ npm test           # matcher unit tests (paths, exact/case/fragment/numeric matc
 npm run test:e2e   # demo server + real browser with the extension loaded, driven over CDP
 ```
 
-test:e2e verifies fetch/XHR/GraphQL capture, partial word and slash-delimited price hover, tight token rectangles, auto-mark on/off, drag-selected text, click-through to ranked candidates, unmatched-hover behavior, click blocking, popup guidance, `Esc` exit, post-inspect page interaction + new capture, badge count, and popup capture controls. Screenshots are written to `test/artifacts/`.
+test:e2e verifies fetch/XHR/GraphQL capture, partial word and slash-delimited price hover, tight token rectangles, auto-mark on/off, text/visibility rescans, input/textarea/select values, drag-selected text, click-through to ranked candidates, unmatched-hover behavior, click blocking, popup guidance, `Esc` exit, post-inspect page interaction + new capture, badge count, and popup capture controls. Screenshots are written to `test/artifacts/`.
 
 Branded Chrome 137+ ignores the `--load-extension` command-line flag used by the E2E harness. The script prefers Edge/Chromium, or point it at Chrome for Testing / Chromium:
 

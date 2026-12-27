@@ -244,6 +244,8 @@
     } catch {
       /* ignore */
     }
+    const visibility = getComputedStyle(el).visibility;
+    if (visibility === "hidden" || visibility === "collapse") return false;
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   }
@@ -701,13 +703,18 @@ code, pre { font-family: var(--mono); }
     const root = document.body || document.documentElement;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     const bestByElement = new Map();
+    const visibilityCache = new WeakMap();
+    const isVisible = (el) => {
+      if (!visibilityCache.has(el)) visibilityCache.set(el, isVisibleElement(el));
+      return visibilityCache.get(el);
+    };
     let visited = 0;
     let candidates = 0;
     let node;
     while ((node = walker.nextNode()) && visited < MAX_VISITED_TEXT_NODES && candidates < MAX_CANDIDATES) {
       visited++;
       const el = node.parentElement;
-      if (!el || isSkippedTree(el) || !isVisibleElement(el)) continue;
+      if (!el || isSkippedTree(el) || !isVisible(el)) continue;
       const text = AVM.normalizeText(node.nodeValue);
       if (!text || text.length > 400) continue;
       candidates++;
@@ -721,7 +728,7 @@ code, pre { font-family: var(--mono); }
     let fieldCount = 0;
     for (const field of fields) {
       if (++fieldCount > MAX_FIELDS) break;
-      if (isSkippedTree(field) || !isVisibleElement(field)) continue;
+      if (isSkippedTree(field.parentElement) || !isVisible(field)) continue;
       const values = collectElementTexts(field);
       for (const value of values) {
         const match = findMatchesForElement(field, value, "annotate").matches[0];
@@ -746,6 +753,12 @@ code, pre { font-family: var(--mono); }
     }, delay);
   }
 
+  function onFieldValueChange(event) {
+    if (!inspectOn || !autoMarksOn) return;
+    const target = event.target;
+    if (target instanceof Element && target.matches("input, textarea, select")) scheduleRescan(180);
+  }
+
   function onDomMutations(mutations) {
     if (!inspectOn || !autoMarksOn) return;
     for (const mutation of mutations) {
@@ -759,7 +772,15 @@ code, pre { font-family: var(--mono); }
   function startMarkObserver() {
     if (!inspectOn || !autoMarksOn || observer) return;
     observer = new MutationObserver(onDomMutations);
-    observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["class", "style", "hidden", "aria-hidden", "value"]
+    });
+    window.addEventListener("input", onFieldValueChange, true);
+    window.addEventListener("change", onFieldValueChange, true);
   }
 
   function stopMarkObserver() {
@@ -767,6 +788,8 @@ code, pre { font-family: var(--mono); }
       observer.disconnect();
       observer = null;
     }
+    window.removeEventListener("input", onFieldValueChange, true);
+    window.removeEventListener("change", onFieldValueChange, true);
     clearTimeout(rescanTimer);
     rescanTimer = 0;
   }
