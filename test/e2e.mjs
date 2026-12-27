@@ -178,6 +178,87 @@ async function dragSelectText(cdp, expression, text) {
     clickCount: 1
   });
 }
+async function resizeDrawerBy(cdp, dx, dy) {
+  const start = await cdp.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    const drawer = sr.querySelector(".drawer");
+    const handle = sr.querySelector(".d-resize-handle");
+    const rect = drawer.getBoundingClientRect();
+    const grip = handle.getBoundingClientRect();
+    return { width: rect.width, height: rect.height, point: { x: grip.left + grip.width / 2, y: grip.top + grip.height / 2 } };
+  })()`);
+  const end = { x: start.point.x + dx, y: start.point.y + dy };
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: start.point.x, y: start.point.y });
+  await cdp.send("Input.dispatchMouseEvent", {
+    type: "mousePressed", x: start.point.x, y: start.point.y, button: "left", buttons: 1, clickCount: 1
+  });
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: end.x, y: end.y, button: "left", buttons: 1 });
+  await cdp.send("Input.dispatchMouseEvent", {
+    type: "mouseReleased", x: end.x, y: end.y, button: "left", buttons: 0, clickCount: 1
+  });
+  return cdp.evaluate(`(() => {
+    const rect = document.querySelector("#avm-host").shadowRoot.querySelector(".drawer").getBoundingClientRect();
+    return { width: rect.width, height: rect.height, left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, viewWidth: innerWidth, viewHeight: innerHeight };
+  })()`);
+}
+
+async function dragDrawerBy(cdp, dx, dy) {
+  const start = await cdp.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    const drawer = sr.querySelector(".drawer");
+    const handle = sr.querySelector(".d-drag-handle");
+    const rect = drawer.getBoundingClientRect();
+    const grip = handle.getBoundingClientRect();
+    return {
+      left: rect.left,
+      top: rect.top,
+      right: rect.right,
+      bottom: rect.bottom,
+      width: window.innerWidth,
+      height: window.innerHeight,
+      point: { x: grip.left + grip.width / 2, y: grip.top + grip.height / 2 }
+    };
+  })()`);
+  const end = { x: start.point.x + dx, y: start.point.y + dy };
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: start.point.x, y: start.point.y });
+  await cdp.send("Input.dispatchMouseEvent", {
+    type: "mousePressed", x: start.point.x, y: start.point.y, button: "left", buttons: 1, clickCount: 1
+  });
+  await cdp.send("Input.dispatchMouseEvent", {
+    type: "mouseMoved", x: end.x, y: end.y, button: "left", buttons: 1
+  });
+  await cdp.send("Input.dispatchMouseEvent", {
+    type: "mouseReleased", x: end.x, y: end.y, button: "left", buttons: 0, clickCount: 1
+  });
+  return cdp.evaluate(`(() => {
+    const rect = document.querySelector("#avm-host").shadowRoot.querySelector(".drawer").getBoundingClientRect();
+    return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: window.innerWidth, height: window.innerHeight };
+  })()`);
+}
+async function dragBannerBy(cdp, dx, dy) {
+  const start = await cdp.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    const banner = sr.querySelector(".banner");
+    const grip = sr.querySelector(".banner-grip");
+    const rect = banner.getBoundingClientRect();
+    const handle = grip.getBoundingClientRect();
+    return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, viewWidth: innerWidth, viewHeight: innerHeight, point: { x: handle.left + handle.width / 2, y: handle.top + handle.height / 2 } };
+  })()`);
+  const end = { x: start.point.x + dx, y: start.point.y + dy };
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: start.point.x, y: start.point.y });
+  await cdp.send("Input.dispatchMouseEvent", {
+    type: "mousePressed", x: start.point.x, y: start.point.y, button: "left", buttons: 1, clickCount: 1
+  });
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: end.x, y: end.y, button: "left", buttons: 1 });
+  await cdp.send("Input.dispatchMouseEvent", {
+    type: "mouseReleased", x: end.x, y: end.y, button: "left", buttons: 0, clickCount: 1
+  });
+  return cdp.evaluate(`(() => {
+    const rect = document.querySelector("#avm-host").shadowRoot.querySelector(".banner").getBoundingClientRect();
+    return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, viewWidth: innerWidth, viewHeight: innerHeight };
+  })()`);
+}
+
 async function centerOfText(cdp, expression, text) {
   return cdp.evaluate(`(() => {
     const el = ${expression};
@@ -585,6 +666,60 @@ try {
   assert.match(drawer1.text, new RegExp("[0-9]+/100"));
   assert.ok(drawer1.text.includes("Same page origin (+6)"));
   assert.ok(drawer1.text.includes("Response key aligns with UI context (+8)"));
+
+  const drawerSizeBefore = await page.evaluate(`(() => {
+    const rect = document.querySelector("#avm-host").shadowRoot.querySelector(".drawer").getBoundingClientRect();
+    return { width: rect.width, height: rect.height };
+  })()`);
+  const smallerDrawer = await resizeDrawerBy(page, -80, -80);
+  assert.ok(smallerDrawer.width < drawerSizeBefore.width);
+  assert.ok(smallerDrawer.height < drawerSizeBefore.height);
+  assert.ok(smallerDrawer.left >= 0 && smallerDrawer.top >= 0);
+  assert.ok(smallerDrawer.right <= smallerDrawer.viewWidth && smallerDrawer.bottom <= smallerDrawer.viewHeight);
+  const resizedShot = await page.send("Page.captureScreenshot", { format: "png" });
+  fs.writeFileSync(path.join(artifactsDir, "drawer-resized.png"), Buffer.from(resizedShot.data, "base64"));
+  const restoredSize = await resizeDrawerBy(page, drawerSizeBefore.width - smallerDrawer.width, drawerSizeBefore.height - smallerDrawer.height);
+  assert.ok(Math.abs(restoredSize.width - drawerSizeBefore.width) <= 2);
+  assert.ok(Math.abs(restoredSize.height - drawerSizeBefore.height) <= 2);
+
+  step("Moving the drawer exposes page content underneath");
+  const drawerBeforeMove = await page.evaluate(`(() => {
+    const rect = document.querySelector("#avm-host").shadowRoot.querySelector(".drawer").getBoundingClientRect();
+    return { left: rect.left, top: rect.top };
+  })()`);
+  const movedDrawer = await dragDrawerBy(page, -600, 24);
+  assert.ok(movedDrawer.left < drawerBeforeMove.left - 100);
+  assert.ok(movedDrawer.left >= 0 && movedDrawer.top >= 0);
+  assert.ok(movedDrawer.right <= movedDrawer.width && movedDrawer.bottom <= movedDrawer.height);
+  const exposedPoint = await centerOfText(page, `document.querySelector("#product-price")`, "$129.99");
+  await hoverAt(page, exposedPoint.x, exposedPoint.y);
+  const exposedPreview = await waitFor("preview on content exposed by moving drawer", async () => {
+    const path = await page.evaluate(`document.querySelector("#avm-host").shadowRoot.querySelector(".tt-path").textContent`);
+    return path.endsWith(".price") ? path : null;
+  }, 4000);
+  assert.match(exposedPreview, /price$/i);
+  const movedDrawerShot = await page.send("Page.captureScreenshot", { format: "png" });
+  fs.writeFileSync(path.join(artifactsDir, "drawer-moved.png"), Buffer.from(movedDrawerShot.data, "base64"));
+  await dragDrawerBy(page, drawerBeforeMove.left - movedDrawer.left, drawerBeforeMove.top - movedDrawer.top);
+  const restoredDrawer = await page.evaluate(`(() => {
+    const rect = document.querySelector("#avm-host").shadowRoot.querySelector(".drawer").getBoundingClientRect();
+    return { left: rect.left, top: rect.top };
+  })()`);
+  assert.ok(Math.abs(restoredDrawer.left - drawerBeforeMove.left) <= 2);
+  assert.ok(Math.abs(restoredDrawer.top - drawerBeforeMove.top) <= 2);
+
+  step("Moving the Select toolbar");
+  const bannerBeforeMove = await page.evaluate(`(() => {
+    const rect = document.querySelector("#avm-host").shadowRoot.querySelector(".banner").getBoundingClientRect();
+    return { left: rect.left, top: rect.top };
+  })()`);
+  const movedBanner = await dragBannerBy(page, -220, -100);
+  assert.ok(movedBanner.left < bannerBeforeMove.left - 100);
+  assert.ok(movedBanner.left >= 0 && movedBanner.top >= 0);
+  assert.ok(movedBanner.right <= movedBanner.viewWidth && movedBanner.bottom <= movedBanner.viewHeight);
+  const restoredBanner = await dragBannerBy(page, bannerBeforeMove.left - movedBanner.left, bannerBeforeMove.top - movedBanner.top);
+  assert.ok(Math.abs(restoredBanner.left - bannerBeforeMove.left) <= 2);
+  assert.ok(Math.abs(restoredBanner.top - bannerBeforeMove.top) <= 2);
 
   // ---------------------------------------------------------------------------
   // 5. Exact text match + response preview + copy button

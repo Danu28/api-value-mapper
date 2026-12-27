@@ -2,7 +2,7 @@
 
 A Chrome/Edge (Manifest V3) extension for testers: activate **Select mode**, hover a page value to preview its API match, then click to see **which response and JSON path produced it**.
 
-Select mode checks the word or number under the pointer and draws a tight preview around a match. Click to open its candidates. For phrases that need manual selection, use **Select text** in the inspect banner and drag over the text; the page still cannot activate. Both paths use the same matcher and score.
+Select mode checks the word or number under the pointer and draws a tight preview around a match. Click to open its candidates. For phrases that need manual selection, use **Select text** in the inspect banner and drag over the text; the page still cannot activate. The in-page drawer can be moved and resized, and the Select toolbar can be moved. The hover tooltip and target rectangle stay anchored to the hovered value. Chrome/Edge controls the toolbar popup, so extension code cannot move or resize it.
 
 ## Features
 
@@ -38,6 +38,8 @@ Select mode checks the word or number under the pointer and draws a tight previe
 5. Click the hovered value to open the ranked candidate drawer.
 
    ![Ranked API candidates with paths, scores, and matched text](docs/images/candidate-details.png)
+
+   Drag the **Drag to move** title bar to reposition the drawer. Use its bottom-right corner grip or focus that grip and press arrow keys to resize; the drawer stays within the viewport. Drag the `⋮` grip on the Select toolbar to move those controls.
 
    The drawer shows:
 
@@ -81,7 +83,7 @@ npm test           # matcher unit tests (paths, exact/case/fragment/numeric matc
 npm run test:e2e   # demo server + real browser with the extension loaded, driven over CDP
 ```
 
-test:e2e verifies fetch/XHR/GraphQL capture, partial word and slash-delimited price hover, tight token rectangles, auto-mark on/off, text/visibility rescans, input/textarea/select values, drag-selected text, click-through to ranked candidates, unmatched-hover behavior, click blocking, popup guidance, `Esc` exit, post-inspect page interaction + new capture, badge count, and popup capture controls. Screenshots are written to `test/artifacts/`.
+test:e2e verifies fetch/XHR/GraphQL capture, partial word and slash-delimited price hover, tight token rectangles, auto-mark on/off, text/visibility rescans, input/textarea/select values, drag-selected text, moving and resizing the details drawer, moving the Select toolbar, click-through to ranked candidates, unmatched-hover behavior, click blocking, popup guidance, `Esc` exit, post-inspect page interaction + new capture, badge count, and popup capture controls. Screenshots are written to `test/artifacts/`.
 
 Branded Chrome 137+ ignores the `--load-extension` command-line flag used by the E2E harness. The script prefers Edge/Chromium, or point it at Chrome for Testing / Chromium:
 
