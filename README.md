@@ -31,9 +31,15 @@ Select mode checks the word or number under the pointer and draws a tight previe
    ```
 
 3. Open the demo, click the extension icon, and turn on **Inspect this page**.
-4. Hover `$1,249.50` in the Orders table. Confirm the preview rectangle and tooltip, then click to open its response and JSON path.
+4. Hover `$1,249.50` in the Orders table. The rectangle and tooltip preview the matched token and its API source.
 
-   For example, the drawer shows:
+   ![Select mode previewing the total and its API path](docs/images/select-mode-hover.png)
+
+5. Click the hovered value to open the ranked candidate drawer.
+
+   ![Ranked API candidates with paths, scores, and matched text](docs/images/candidate-details.png)
+
+   The drawer shows:
 
    ```
    GET /api/orders?status=all   200
@@ -41,6 +47,12 @@ Select mode checks the word or number under the pointer and draws a tight previe
    = 1249.5
    matched "1,249.50" · formatted number match
    ```
+
+**Optional workflows:** click **Select text** in the inspect banner and drag over a phrase when you need more control, or turn on **Auto marks** to highlight matches across the page.
+
+![Select text fallback showing a manually selected phrase](docs/images/select-text-fallback.png)
+
+![Auto marks highlighting all matching values](docs/images/auto-marks.png)
 
 The demo exercises five data sources: `fetch` JSON, filtered `fetch` via query string, GraphQL `POST` (`ProductDetails`), `XMLHttpRequest` with `responseType = "json"`, and `XMLHttpRequest` with a text response.
 
