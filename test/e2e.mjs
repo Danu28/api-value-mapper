@@ -134,6 +134,50 @@ async function centerOf(cdp, expression) {
   return cdp.evaluate(`(() => { const el = ${expression}; if (!el) throw new Error("element not found"); el.scrollIntoView({ block: "center", inline: "center" }); const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
 }
 
+async function dragSelectText(cdp, expression, text) {
+  const points = await cdp.evaluate(`(() => {
+    const el = ${expression};
+    if (!el) throw new Error("selection target not found");
+    const needle = ${JSON.stringify(text)};
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const start = node.nodeValue.indexOf(needle);
+      if (start < 0) continue;
+      const range = document.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, start + needle.length);
+      const rect = range.getBoundingClientRect();
+      const y = rect.top + rect.height / 2;
+      return { start: { x: rect.left + 1, y }, end: { x: rect.right - 1, y } };
+    }
+    throw new Error("selection text not found");
+  })()`);
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: points.start.x, y: points.start.y });
+  await cdp.send("Input.dispatchMouseEvent", {
+    type: "mousePressed",
+    x: points.start.x,
+    y: points.start.y,
+    button: "left",
+    buttons: 1,
+    clickCount: 1
+  });
+  await cdp.send("Input.dispatchMouseEvent", {
+    type: "mouseMoved",
+    x: points.end.x,
+    y: points.end.y,
+    button: "left",
+    buttons: 1
+  });
+  await cdp.send("Input.dispatchMouseEvent", {
+    type: "mouseReleased",
+    x: points.end.x,
+    y: points.end.y,
+    button: "left",
+    buttons: 0,
+    clickCount: 1
+  });
+}
 async function centerOfText(cdp, expression, text) {
   return cdp.evaluate(`(() => {
     const el = ${expression};
@@ -521,6 +565,38 @@ try {
   await sleep(150);
   let drawerHidden = await page.evaluate(`document.querySelector("#avm-host").shadowRoot.querySelector(".drawer").hidden`);
   assert.equal(drawerHidden, true, "drawer should hide after close click");
+
+  step("Using the optional Select text fallback");
+  const textSelectButton = await page.evaluate(`(() => {
+    const button = document.querySelector("#avm-host").shadowRoot.querySelector(".banner-text-select");
+    const rect = button.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  })()`);
+  await clickAt(page, textSelectButton.x, textSelectButton.y);
+  assert.equal(
+    await page.evaluate(`document.querySelector("#avm-host").shadowRoot.querySelector(".banner-text-select").getAttribute("aria-pressed")`),
+    "true"
+  );
+  await dragSelectText(page, `document.querySelector('tr[data-order-id="ORD-1042"] .customer-name')`, "Maya Chen");
+  const selectedTextDrawer = await waitFor("manual text selection details", async () => {
+    const info = await page.evaluate(`(() => {
+      const sr = document.querySelector("#avm-host").shadowRoot;
+      const drawer = sr.querySelector(".drawer");
+      return {
+        label: drawer.querySelector(".d-label").textContent,
+        text: drawer.innerText,
+        mode: sr.querySelector(".banner-text-select").getAttribute("aria-pressed"),
+        selected: window.getSelection().toString()
+      };
+    })()`);
+    return info.label === "Selected text" ? info : null;
+  }, 4000);
+  assert.match(selectedTextDrawer.text, /Maya Chen/);
+  assert.ok(selectedTextDrawer.text.includes("data.orders[0].customer.name"));
+  assert.equal(selectedTextDrawer.selected, "Maya Chen");
+  assert.equal(selectedTextDrawer.mode, "false", "manual text selection should return to hover Select mode");
+  const manualSelectionShot = await page.send("Page.captureScreenshot", { format: "png" });
+  fs.writeFileSync(path.join(artifactsDir, "manual-selection.png"), Buffer.from(manualSelectionShot.data, "base64"));
 
   step("Hovering a nonmatching button shows no preview");
   const refreshBefore = await page.evaluate(`document.getElementById("refresh-count").textContent`);

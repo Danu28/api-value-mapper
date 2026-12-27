@@ -59,6 +59,8 @@
     "reset"
   ]);
   const BLOCK_EVENTS = [
+    "pointerdown",
+    "pointerup",
     "mousedown",
     "mouseup",
     "click",
@@ -154,6 +156,9 @@
   // ---------------------------------------------------------------------------
 
   let inspectOn = false;
+  let manualTextSelectOn = false;
+  let selectionDragOn = false;
+  let selectionRaf = 0;
   let host = null;
   let shadow = null;
   let ui = null;
@@ -330,6 +335,12 @@ code, pre { font-family: var(--mono); }
 }
 @keyframes avm-pulse { 50% { opacity: 0.4; } }
 .banner-text { font-size: 12px; color: var(--fg); }
+.banner-text-select {
+  border: 1px solid var(--border); background: var(--surface); padding: 3px 9px;
+  border-radius: 999px; font-size: 11px; font-weight: 600;
+}
+.banner-text-select[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.banner-text-select:hover { background: var(--border); }
 .banner-stop {
   border: 0; background: var(--surface); padding: 3px 9px; border-radius: 999px;
   font-size: 11px; font-weight: 600; display: inline-flex; align-items: center; gap: 5px;
@@ -521,11 +532,15 @@ code, pre { font-family: var(--mono); }
     const banner = h("div", "banner");
     const bannerDot = h("span", "banner-dot");
     const bannerText = h("span", "banner-text", "Select mode · hover a match, then click to inspect");
+    const bannerTextSelect = h("button", "banner-text-select", "Select text");
+    bannerTextSelect.type = "button";
+    bannerTextSelect.setAttribute("aria-pressed", "false");
+    bannerTextSelect.addEventListener("click", toggleManualTextSelect);
     const bannerStop = h("button", "banner-stop");
     bannerStop.type = "button";
     bannerStop.append(document.createTextNode("Stop"), h("kbd", null, "Esc"));
     bannerStop.addEventListener("click", disableInspect);
-    banner.append(bannerDot, bannerText, bannerStop);
+    banner.append(bannerDot, bannerText, bannerTextSelect, bannerStop);
 
     const drawer = h("aside", "drawer");
     drawer.hidden = true;
@@ -548,14 +563,30 @@ code, pre { font-family: var(--mono); }
       ttScore,
       banner,
       bannerText,
+      bannerTextSelect,
       drawer
     };
     updateBanner();
   }
 
+  function toggleManualTextSelect() {
+    manualTextSelectOn = !manualTextSelectOn;
+    selectionDragOn = false;
+    if (selectionRaf) {
+      cancelAnimationFrame(selectionRaf);
+      selectionRaf = 0;
+    }
+    if (manualTextSelectOn) clearPendingHover();
+    updateBanner();
+  }
+
   function updateBanner() {
     if (!ui) return;
-    ui.bannerText.textContent = "Select mode · hover a match, then click to inspect";
+    ui.bannerText.textContent = manualTextSelectOn
+      ? "Drag across text to inspect it"
+      : "Select mode · hover a match, then click to inspect";
+    ui.bannerTextSelect.textContent = manualTextSelectOn ? "Cancel" : "Select text";
+    ui.bannerTextSelect.setAttribute("aria-pressed", String(manualTextSelectOn));
   }
 
   // ---------------------------------------------------------------------------
@@ -601,6 +632,10 @@ code, pre { font-family: var(--mono); }
 
   function onMouseMove(event) {
     if (!inspectOn || !ui) return;
+    if (selectionDragOn) {
+      hideHover();
+      return;
+    }
     const path = typeof event.composedPath === "function" ? event.composedPath() : [];
     if (host && path.includes(host)) {
       clearPendingHover();
@@ -648,7 +683,7 @@ code, pre { font-family: var(--mono); }
     hoverRaf = 0;
     const pending = pendingPointer;
     pendingPointer = null;
-    if (!inspectOn || !ui || !pending) {
+    if (!inspectOn || !ui || !pending || selectionDragOn) {
       hideHover();
       return;
     }
@@ -744,11 +779,28 @@ code, pre { font-family: var(--mono); }
     const path = typeof event.composedPath === "function" ? event.composedPath() : [];
     if (host && path.includes(host)) return;
 
+    const pointerBoundary = event.type === "pointerdown" || event.type === "pointerup";
+    if (manualTextSelectOn && (pointerBoundary || event.type === "mousedown" || event.type === "mouseup")) {
+      if (event.type === "mousedown") {
+        selectionDragOn = true;
+        clearPendingHover();
+      } else if (event.type === "mouseup") {
+        selectionDragOn = false;
+        scheduleManualTextInspection();
+      }
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (pointerBoundary) return;
+
     event.preventDefault();
     event.stopPropagation();
     event.stopImmediatePropagation();
 
     if (event.type === "click") {
+      const selection = window.getSelection();
+      if (manualTextSelectOn && selection && !selection.isCollapsed && selection.toString().trim()) return;
       const target = event.target;
       if (target instanceof Element && !(host && (target === host || host.contains(target)))) {
         inspectElement(target, event.clientX, event.clientY);
@@ -766,6 +818,50 @@ code, pre { font-family: var(--mono); }
     }
   }
 
+  function scheduleManualTextInspection() {
+    if (selectionRaf) cancelAnimationFrame(selectionRaf);
+    selectionRaf = requestAnimationFrame(() => {
+      selectionRaf = 0;
+      if (!inspectOn || !manualTextSelectOn) return;
+      const selection = window.getSelection();
+      if (!selection || selection.isCollapsed || !selection.toString().trim()) return;
+
+      manualTextSelectOn = false;
+      selectionDragOn = false;
+      clearPendingHover();
+      updateBanner();
+      inspectSelectedText(selection);
+    });
+  }
+
+  function inspectSelectedText(selection) {
+    const selectedText = AVM.normalizeText(selection.toString());
+    if (!selectedText) return;
+    const searchText = selectedText.slice(0, 600);
+    const anchor = selection.anchorNode;
+    const focus = selection.focusNode;
+    const anchorElement = anchor && (anchor.nodeType === Node.ELEMENT_NODE ? anchor : anchor.parentElement);
+    const focusElement = focus && (focus.nodeType === Node.ELEMENT_NODE ? focus : focus.parentElement);
+    const contextText = [anchorElement, focusElement].filter(Boolean).map(collectElementContext).join(" ");
+    const rawMatches = AVM.findMatches(searchText, getSearchIndex(), {
+      mode: "inspect",
+      maxResults: 24,
+      maxTextLength: 600
+    });
+    const matches = AVM.rankMatches(rawMatches, {
+      pageUrl: location.href,
+      contextText,
+      visibleText: searchText
+    });
+    for (const match of matches) match.pageText = searchText;
+    renderDrawer({
+      texts: [searchText],
+      matches,
+      total: matches.length,
+      selection: true,
+      truncated: selectedText.length > searchText.length
+    });
+  }
   function collectElementTexts(el) {
     const texts = [];
     const push = (text) => {
@@ -1030,12 +1126,15 @@ code, pre { font-family: var(--mono); }
 
     const body = h("div", "d-body");
     const clicked = h("div", "d-clicked");
-    clicked.append(h("div", "d-label", "Selected value"));
+    clicked.append(h("div", "d-label", info.selection ? "Selected text" : "Selected value"));
     const primary = info.texts[0] || "";
     let snippet = truncate(primary, 110);
     if (info.texts.length > 1) snippet += " (+" + (info.texts.length - 1) + " more)";
     clicked.append(h("div", "d-clicked-text", snippet || "(empty)"));
     body.append(clicked);
+    if (info.truncated) {
+      clicked.append(h("div", "d-empty-hint", "Only the first 600 characters are searched."));
+    }
 
     if (!captures.length) {
       body.append(
@@ -1044,8 +1143,8 @@ code, pre { font-family: var(--mono); }
     } else if (!info.matches.length) {
       body.append(
         emptyState(
-          "No API value matches this element",
-          "Only JSON responses from fetch and XMLHttpRequest are indexed. Hover a different value or trigger another API response."
+          info.selection ? "No API values match this selection" : "No API value matches this element",
+          "Only JSON responses from fetch and XMLHttpRequest are indexed. Hover a value or select a shorter phrase."
         )
       );
     } else {
@@ -1125,6 +1224,12 @@ code, pre { font-family: var(--mono); }
     if (!inspectOn) return;
     inspectOn = false;
     unlistenAll();
+    if (selectionRaf) {
+      cancelAnimationFrame(selectionRaf);
+      selectionRaf = 0;
+    }
+    manualTextSelectOn = false;
+    selectionDragOn = false;
     clearPendingHover();
     elementMatchCache = new WeakMap();
     if (host) {

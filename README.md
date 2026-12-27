@@ -2,7 +2,7 @@
 
 A Chrome/Edge (Manifest V3) extension for testers: activate **Select mode**, hover a page value to preview its API match, then click to see **which response and JSON path produced it**.
 
-Select mode checks the word or number under the pointer inside its hovered element. A matching token gets a tight preview rectangle and tooltip; clicking opens candidates for that same token. Page actions stay blocked while Select mode is active.
+Select mode checks the word or number under the pointer and draws a tight preview around a match. Click to open its candidates. For phrases that need manual selection, use **Select text** in the inspect banner and drag over the text; the page still cannot activate. Both paths use the same matcher and score.
 
 ## Features
 
@@ -15,7 +15,7 @@ Select mode checks the word or number under the pointer inside its hovered eleme
 - Hover preview in an isolated Shadow DOM: a rectangle appears around the hovered word or number token only when it has a match; the tooltip shows the matched page text, API value, request, JSON path, match type, and score.
 - Match details explain exact, case-insensitive, partial-text, and formatted-number matches, and show matched page text beside the API value. Each candidate has an explainable 1–100 heuristic score; match type sets a non-overlapping score band, then same-origin, response-key/path, route, and safe query context add points. This score ranks candidates; it is not a probability.
 - When several responses or paths match, candidates are ranked strongest-first with their score signals and evidence side by side. Sensitive and tracking query parameters are ignored for scoring; cross-origin responses are not automatically treated as unrelated.
-- **Select mode** is the single interaction mode: hover to preview a match, click to open details. It does not scan or mark the whole page. Page click actions remain blocked; `Esc` or **Stop** exits inspect mode.
+- **Select mode** is the default: hover to preview a match and click to open details. Use the optional **Select text** button for drag-selected phrases. Neither path scans or marks the whole page; page click actions remain blocked. `Esc` or **Stop** exits inspect mode.
 - Popup lists captured responses with status/time/value counts, toggles inspect mode, and clears captures. Toolbar badge shows the number of captured responses in the tab.
 - Everything stays local to the page; no data leaves the browser.
 
@@ -47,7 +47,7 @@ The demo exercises five data sources: `fetch` JSON, filtered `fetch` via query s
 
 1. `src/injected.js` runs in the page's main world at `document_start` and wraps `fetch` / `XMLHttpRequest` (responses are cloned/observed; page behavior is unchanged). JSON bodies up to 600 KB are posted to the isolated content script via `window.postMessage`.
 2. `src/content.js` stores up to 150 captures per document and indexes every leaf with `src/matcher.js` (`data.orders[2].customer.name` style paths).
-3. Select mode extracts the word or currency/number token under the pointer and matches that partial text against captured values (including words and numbers inside composite JSON strings). It draws the rectangle around that token, not the entire text node. Clicking uses the same token and opens the scored candidate drawer. Match ordering uses match type first (exact → case-insensitive → fragment → formatted number), then a 1–100 heuristic score from page-origin, UI-label/JSON-path, route, and non-sensitive query alignment; ties prefer longer API values and newer captures. The score is a ranking aid, not a probability.
+3. Select mode extracts the word or currency/number token under the pointer, while **Select text** searches a manually dragged phrase. Both use the same local matcher and 1–100 heuristic score. Match ordering uses match type first (exact → case-insensitive → fragment → formatted number), then context from page-origin, UI-label/JSON-path, route, and non-sensitive query alignment; ties prefer longer API values and newer captures. The score is a ranking aid, not a probability. Manual selections longer than 600 characters are searched by their first 600 characters.
 4. `src/background.js` only maintains the toolbar badge; the popup talks to the active tab's content script directly.
 
 ## Limitations
@@ -68,7 +68,7 @@ npm test           # matcher unit tests (paths, exact/case/fragment/numeric matc
 npm run test:e2e   # demo server + real browser with the extension loaded, driven over CDP
 ```
 
-test:e2e verifies fetch/XHR/GraphQL capture, partial word and slash-delimited price hover, tight token rectangles, click-through to ranked candidates, unmatched-hover behavior, click blocking, popup guidance, `Esc` exit, post-inspect page interaction + new capture, badge count, and popup capture controls. Screenshots are written to `test/artifacts/`.
+test:e2e verifies fetch/XHR/GraphQL capture, partial word and slash-delimited price hover, tight token rectangles, optional drag-selected text, click-through to ranked candidates, unmatched-hover behavior, click blocking, popup guidance, `Esc` exit, post-inspect page interaction + new capture, badge count, and popup capture controls. Screenshots are written to `test/artifacts/`.
 
 Branded Chrome 137+ ignores the `--load-extension` command-line flag used by the E2E harness. The script prefers Edge/Chromium, or point it at Chrome for Testing / Chromium:
 
