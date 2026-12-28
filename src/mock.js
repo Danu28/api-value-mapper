@@ -133,7 +133,13 @@
     if (!rules.length || !json || typeof json !== "object") return null;
     const byPath = new Map();
     for (const rule of rules) {
-      if (rule && typeof rule.path === "string") byPath.set(rule.path, rule);
+      if (!rule || typeof rule.path !== "string") continue;
+      let byValue = byPath.get(rule.path);
+      if (!byValue) {
+        byValue = new Map();
+        byPath.set(rule.path, byValue);
+      }
+      byValue.set(rule.value, rule);
     }
     const map = {};
     const stats = { leaves: 0, changed: 0 };
@@ -145,7 +151,7 @@
       }
       if (typeof node !== "object") {
         stats.leaves++;
-        const rule = byPath.get(path);
+        const rule = byPath.get(path) && byPath.get(path).get(node);
         if (
           rule &&
           typeof rule.value === typeof node &&

@@ -1112,6 +1112,61 @@ try {
   assert.equal(pinnedDrawer.cards, 1);
   assert.equal(await page.evaluate(`document.getElementById("user-name").textContent`), "Maya Chen");
 
+  step("Bulk mock all listed candidates and offer a deliberate reload");
+  const unpinPoint = await page.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    const button = Array.from(sr.querySelectorAll("button")).find((item) => item.textContent === "Unpin · show all candidates");
+    if (!button) return null;
+    const rect = button.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  })()`);
+  assert.ok(unpinPoint, "Unpin should restore the full candidate list");
+  await clickAt(page, unpinPoint.x, unpinPoint.y);
+  const bulkButtonInfo = await page.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    return { candidates: sr.querySelectorAll(".m-card").length, button: sr.querySelector(".bulk-mock-btn")?.textContent || "" };
+  })()`);
+  assert.ok(bulkButtonInfo.candidates > 1);
+  assert.match(bulkButtonInfo.button, /^Mock all listed candidates/);
+  const bulkButtonPoint = await page.evaluate(`(() => {
+    const button = document.querySelector("#avm-host").shadowRoot.querySelector(".bulk-mock-btn");
+    const rect = button.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  })()`);
+  await clickAt(page, bulkButtonPoint.x, bulkButtonPoint.y);
+  const bulkResult = await waitFor("bulk mock rules", async () => {
+    const ui = await page.evaluate(`(() => {
+      const sr = document.querySelector("#avm-host").shadowRoot;
+      return { result: sr.querySelector(".bulk-mock-result")?.textContent || "", reload: !!sr.querySelector(".bulk-mock-reload") };
+    })()`);
+    const state = await sendToTab({ type: "avm:state" });
+    return ui.reload && state.mockRules.length > 1 && /Added [1-9]\d* rules?/.test(ui.result) ? { ui, state } : null;
+  }, 10000);
+  assert.match(bulkResult.ui.result, /skipped/);
+  assert.equal(await page.evaluate(`document.getElementById("user-name").textContent`), "Maya Chen", "bulk setup must not reload the page automatically");
+  const bulkReloadPoint = await page.evaluate(`(() => {
+    const button = document.querySelector("#avm-host").shadowRoot.querySelector(".bulk-mock-reload");
+    const rect = button.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  })()`);
+  await clickAt(page, bulkReloadPoint.x, bulkReloadPoint.y);
+  const bulkReloadedName = await waitFor("profile value after bulk reload", async () => {
+    const value = await page.evaluate(`document.getElementById("user-name").textContent`);
+    return value !== "Loading…" ? value : null;
+  }, 10000);
+  assert.match(bulkReloadedName, /^U\d{3}-Maya Chen$/);
+  const clearedBulk = await sendToTab({ type: "avm:mockClear" });
+  assert.equal(clearedBulk.mockRules.length, 0);
+  const clearedCaptures = await sendToTab({ type: "avm:clear" });
+  assert.equal(clearedCaptures.captures.length, 0);
+  await sendToTab({ type: "avm:inspect", enabled: false });
+  const restorePoint = await centerOf(page, `document.getElementById("refresh-btn")`);
+  await clickAt(page, restorePoint.x, restorePoint.y);
+  await waitFor("original profile after bulk cleanup", async () => {
+    const value = await page.evaluate(`document.getElementById("user-name").textContent`);
+    return value === "Maya Chen" ? value : null;
+  }, 5000);
+
   step("Surgical mock rule tags only one leaf and survives a reload");
   const ruleResult = await sendToTab({
     type: "avm:mockRule",
@@ -1128,8 +1183,9 @@ try {
   });
   assert.equal(guardResult.ok, false);
   assert.match(guardResult.reason, /Identifier-like/);
+  await sendToTab({ type: "avm:inspect", enabled: true });
   const bannerMockText = await page.evaluate(`document.querySelector("#avm-host").shadowRoot.querySelector(".banner-mock").textContent`);
-  assert.equal(bannerMockText, "Rules: 1 · Pins: 1");
+  assert.equal(bannerMockText, "Rules: 1 · Pins: 0");
   await sendToTab({ type: "avm:inspect", enabled: false });
   const refreshForMock = await centerOf(page, `document.getElementById("refresh-btn")`);
   await clickAt(page, refreshForMock.x, refreshForMock.y);

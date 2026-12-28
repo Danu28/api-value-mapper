@@ -413,6 +413,20 @@ test("appendToSearchIndex matches createSearchIndex incrementally", () => {
   assert.equal(AVM.findMatches("89.99", incremental)[0].captureId, "c2");
 });
 
+test("rules support different original values at the same response path", () => {
+  const url = "http://127.0.0.1/api/profile";
+  const state = AVM_MOCK.createMockState();
+  const maya = AVM_MOCK.createRule({ url, path: "record.owner", value: "Maya Chen" }, state);
+  const liam = AVM_MOCK.createRule({ url, path: "record.owner", value: "Liam Okafor" }, state);
+  assert.equal(maya.ok, true);
+  assert.equal(liam.ok, true);
+  const rules = [maya.rule, liam.rule];
+  const taggedMaya = AVM_MOCK.applyRules({ record: { owner: "Maya Chen" } }, { url, rules });
+  const taggedLiam = AVM_MOCK.applyRules({ record: { owner: "Liam Okafor" } }, { url, rules });
+  assert.equal(taggedMaya.json.record.owner, maya.rule.token);
+  assert.equal(taggedLiam.json.record.owner, liam.rule.token);
+});
+
 test("targeted rules produce a 1-of-1 exact match with other duplicates intact", () => {
   const url = "http://127.0.0.1/api/orders";
   const state = AVM_MOCK.createMockState();

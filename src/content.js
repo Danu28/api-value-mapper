@@ -177,6 +177,7 @@
   let pins = new Map();
   let lastDrawerInfo = null;
   let ruleRequestSeq = 0;
+  let bulkMockInProgress = false;
 
   const SESSION_RULES = "avm:mockRules";
   const SESSION_PINS = "avm:pins";
@@ -278,6 +279,41 @@
     });
   }
 
+
+  function mockSpecForMatch(match, capture) {
+    if (!match || !capture) return null;
+    const map = capture.mockMap;
+    const original = map && Object.prototype.hasOwnProperty.call(map, match.path) ? map[match.path] : match.value;
+    if (typeof original !== "string" && !(typeof original === "number" && Number.isFinite(original))) return null;
+    return { url: capture.url, path: match.path, value: original };
+  }
+
+  function hasMockRule(spec) {
+    return mockRules.some((rule) => rule.url === spec.url && rule.path === spec.path && rule.value === spec.value);
+  }
+
+  async function mockListedCandidates(matches) {
+    const result = { added: 0, skipped: 0, failed: 0 };
+    const seen = new Set();
+    for (const match of matches) {
+      const spec = mockSpecForMatch(match, getCapture(match.captureId));
+      if (!spec) {
+        result.skipped++;
+        continue;
+      }
+      const key = JSON.stringify([spec.url, spec.path, typeof spec.value, spec.value]);
+      if (seen.has(key) || hasMockRule(spec)) {
+        result.skipped++;
+        continue;
+      }
+      seen.add(key);
+      const created = await addMockRule(spec);
+      if (created.ok) result.added++;
+      else if (/Identifier-like|Only string and finite number|must stay unchanged/.test(created.reason || "")) result.skipped++;
+      else result.failed++;
+    }
+    return result;
+  }
 
   function clearScoped() {
     mockRules = [];
@@ -1667,16 +1703,15 @@ code, pre { font-family: var(--mono); }
       actions.append(pinBtn);
     }
     if (info && info.total > 1) {
-      const map = capture.mockMap;
-      const original = map && Object.prototype.hasOwnProperty.call(map, match.path) ? map[match.path] : match.value;
-      const mockable = typeof original === "string" || (typeof original === "number" && Number.isFinite(original));
-      const existingRule = mockable && mockRules.some((r) => r.url === capture.url && r.path === match.path && r.value === original);
-      const mockBtn = h("button", "copy-btn", existingRule ? "Mocked · reload" : "Mock this value");
+      const spec = mockSpecForMatch(match, capture);
+      const existingRule = spec && hasMockRule(spec);
+      const mockBtn = h("button", "copy-btn mock-rule-btn", existingRule ? "Mocked · reload" : "Mock this value");
       mockBtn.type = "button";
-      mockBtn.disabled = !mockable || existingRule;
+      mockBtn.disabled = bulkMockInProgress || !spec || existingRule;
       mockBtn.title = "Tag only this leaf in future responses (changes page data; reload to apply)";
       mockBtn.addEventListener("click", async () => {
-        const created = await addMockRule({ url: capture.url, path: match.path, value: original });
+        if (bulkMockInProgress || !spec) return;
+        const created = await addMockRule(spec);
         updateBanner();
         renderDrawer({
           ...info,
@@ -1955,6 +1990,45 @@ code, pre { font-family: var(--mono); }
               : "Match type sets the score band; UI, JSON-path, request, and same-record context add points. Not a probability. Ties prefer longer values, then newer responses."
           )
         );
+      }
+      if (!info.pinned && info.total > 1) {
+        const listedMatches = info.matches.slice(0, DRAWER_MATCH_LIMIT);
+        const bulkBtn = h("button", "copy-btn bulk-mock-btn", "Mock all listed candidates (" + listedMatches.length + ")");
+        bulkBtn.type = "button";
+        bulkBtn.disabled = bulkMockInProgress;
+        bulkBtn.title = "Add rules for eligible candidates shown here; reload to apply them.";
+        bulkBtn.addEventListener("click", async () => {
+          if (bulkMockInProgress) return;
+          bulkMockInProgress = true;
+          for (const button of drawer.querySelectorAll(".mock-rule-btn, .bulk-mock-btn")) button.disabled = true;
+          bulkBtn.textContent = "Mocking listed candidates…";
+          let result;
+          try {
+            result = await mockListedCandidates(listedMatches);
+          } catch {
+            result = { added: 0, skipped: 0, failed: listedMatches.length };
+          }
+          bulkMockInProgress = false;
+          updateBanner();
+          if (!drawer.hidden && lastDrawerInfo === info) renderDrawer({ ...info, bulkMockResult: result });
+        });
+        section.append(bulkBtn);
+      }
+      if (info.bulkMockResult) {
+        const result = info.bulkMockResult;
+        section.append(
+          h(
+            "div",
+            "d-rank-hint bulk-mock-result",
+            "Added " + result.added + (result.added === 1 ? " rule" : " rules") + "; skipped " + result.skipped + "; failed " + result.failed + "."
+          )
+        );
+        if (result.added > 0) {
+          const reloadBtn = h("button", "copy-btn bulk-mock-reload", "Reload page to apply");
+          reloadBtn.type = "button";
+          reloadBtn.addEventListener("click", () => location.reload());
+          section.append(reloadBtn);
+        }
       }
       const list = h("div", "d-matches");
       for (const match of info.matches.slice(0, DRAWER_MATCH_LIMIT)) {

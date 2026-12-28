@@ -24,8 +24,15 @@
     if (globalThis.AVM_MOCK) mockState = globalThis.AVM_MOCK.createMockState(mockRules);
   }
 
+  try {
+    const savedRules = JSON.parse(window.sessionStorage.getItem("avm:mockRules") || "[]");
+    if (Array.isArray(savedRules)) setMockRules(savedRules);
+  } catch {
+    /* storage may be unavailable for opaque origins */
+  }
+
   function ruleKey(rule) {
-    return rule.url + "\u0000" + rule.path + "\u0000" + String(rule.value);
+    return rule.url + "\u0000" + rule.path + "\u0000" + typeof rule.value + "\u0000" + String(rule.value);
   }
 
   window.addEventListener("message", (event) => {
