@@ -98,6 +98,12 @@
   let searchDirty = true;
   let elementMatchCache = new WeakMap();
   const recordContextCache = new Map();
+  const CAPTURE_DOMAINS_KEY = "avm:captureDomains";
+  const observedDomains = new Set();
+  const pendingCaptures = [];
+  let captureDomains = null;
+  let captureSettingsReady = false;
+  let captureSettingsRevision = 0;
 
   function getCapture(id) {
     return captureById.get(id) || null;
@@ -114,6 +120,16 @@
 
   function ingestCapture(raw) {
     if (!raw || typeof raw !== "object") return;
+    if (!captureSettingsReady) {
+      if (pendingCaptures.length >= MAX_CAPTURES) pendingCaptures.shift();
+      pendingCaptures.push(raw);
+      return;
+    }
+    ingestCaptureNow(raw);
+  }
+
+  function ingestCaptureNow(raw) {
+    if (!raw || typeof raw !== "object") return;
     const url = typeof raw.url === "string" ? raw.url : "";
     if (!/^https?:/i.test(url)) return;
     const responseText = typeof raw.responseText === "string" ? raw.responseText : "";
@@ -127,10 +143,21 @@
     }
     if (json === null || typeof json !== "object") return;
 
+    let domain;
+    try {
+      domain = new URL(url).hostname.toLowerCase();
+    } catch {
+      return;
+    }
+    if (!domain) return;
+    observedDomains.add(domain);
+    if (captureDomains && !captureDomains.has(domain)) return;
+
     const capture = {
       id: "c" + ++captureSeq,
       method: String(raw.method || "GET").toUpperCase(),
       url,
+      domain,
       status: Number(raw.status) || 0,
       statusText: typeof raw.statusText === "string" ? raw.statusText : "",
       time: Number(raw.time) || Date.now(),
@@ -174,6 +201,75 @@
   });
 
   let mockRules = [];
+
+  function normalizeCaptureDomains(value) {
+    if (!Array.isArray(value)) return null;
+    return new Set(value.filter((domain) => typeof domain === "string" && domain).map((domain) => domain.toLowerCase()));
+  }
+
+  function applyCaptureDomains(value) {
+    const next = normalizeCaptureDomains(value);
+    const same = captureDomains === null
+      ? next === null
+      : next !== null && captureDomains.size === next.size && Array.from(captureDomains).every((domain) => next.has(domain));
+    if (same) return;
+    captureDomains = next;
+
+    let removedPins = false;
+    if (captureDomains) {
+      for (const [key, pin] of pins) {
+        let domain = "";
+        try {
+          domain = new URL(pin.url).hostname.toLowerCase();
+        } catch {
+          /* discard pins without a valid source URL while filtering */
+        }
+        if (!captureDomains.has(domain)) {
+          pins.delete(key);
+          removedPins = true;
+        }
+      }
+    }
+    if (removedPins) saveSession();
+
+    const retained = captures.filter((capture) => !captureDomains || captureDomains.has(capture.domain));
+    const removedCaptures = retained.length !== captures.length;
+    if (removedCaptures) {
+      captures.splice(0, captures.length, ...retained);
+      captureById.clear();
+      for (const capture of captures) captureById.set(capture.id, capture);
+      recordContextCache.clear();
+      searchIndex = null;
+      searchDirty = true;
+    }
+    if (!removedCaptures && !removedPins) return;
+
+    elementMatchCache = new WeakMap();
+    lastDrawerInfo = null;
+    if (inspectOn) {
+      if (ui && ui.drawer) ui.drawer.hidden = true;
+      invalidateMatches();
+    }
+    if (removedCaptures) notifyBadge();
+    if (removedPins && inspectOn) updateBanner();
+  }
+
+  function loadCaptureSettings() {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== "local" || !Object.prototype.hasOwnProperty.call(changes, CAPTURE_DOMAINS_KEY)) return;
+      captureSettingsRevision++;
+      applyCaptureDomains(changes[CAPTURE_DOMAINS_KEY].newValue);
+    });
+
+    const revision = captureSettingsRevision;
+    chrome.storage.local.get(CAPTURE_DOMAINS_KEY, (items) => {
+      if (captureSettingsRevision === revision && !chrome.runtime.lastError) {
+        captureDomains = normalizeCaptureDomains(items[CAPTURE_DOMAINS_KEY]);
+      }
+      captureSettingsReady = true;
+      for (const raw of pendingCaptures.splice(0)) ingestCaptureNow(raw);
+    });
+  }
   let pins = new Map();
   let lastDrawerInfo = null;
   let ruleRequestSeq = 0;
@@ -2196,6 +2292,8 @@ code, pre { font-family: var(--mono); }
 
       mockRules: mockRules.map((r) => ({ url: r.url, path: r.path, value: r.value, token: r.token })),
       pins: Array.from(pins.values()),
+      domains: Array.from(new Set([...observedDomains, ...(captureDomains || [])])).sort(),
+      captureDomains: captureDomains === null ? null : Array.from(captureDomains).sort(),
       captures: captures.map((capture) => ({
         id: capture.id,
         method: capture.method,
@@ -2213,6 +2311,13 @@ code, pre { font-family: var(--mono); }
     if (!message || typeof message !== "object" || sender.id !== chrome.runtime.id) return;
     try {
       if (message.type === "avm:state") {
+        sendResponse(buildState());
+      } else if (message.type === "avm:domains") {
+        if (message.domains !== null && !Array.isArray(message.domains)) {
+          sendResponse({ ok: false, error: "Invalid capture domain selection." });
+          return;
+        }
+        applyCaptureDomains(message.domains);
         sendResponse(buildState());
       } else if (message.type === "avm:inspect") {
         if (message.enabled) enableInspect();
@@ -2264,6 +2369,7 @@ code, pre { font-family: var(--mono); }
   });
 
   loadSession();
+  loadCaptureSettings();
   postMockRules();
   notifyBadge();
 })();

@@ -8,6 +8,10 @@
     mockDesc: $("mock-desc"),
     mockClear: $("mock-clear"),
     status: $("status"),
+    domainsDesc: $("domains-desc"),
+    domainsList: $("domain-list"),
+    domainsEmpty: $("domains-empty"),
+    domainsAll: $("domains-all"),
     statCaptures: $("stat-captures"),
     statValues: $("stat-values"),
     listHead: $("list-head"),
@@ -23,8 +27,11 @@
     ruleCount: 0,
     pinCount: 0,
     captures: [],
+    domains: [],
+    captureDomains: null,
     error: null,
-    busy: false
+    busy: false,
+    domainsBusy: false
   };
 
   let lastSignature = "";
@@ -101,9 +108,32 @@
       els.status.hidden = false;
       els.status.className = "status error";
       els.status.textContent = "No active tab found.";
+    } else if (state.error === "settings") {
+      els.status.hidden = false;
+      els.status.className = "status error";
+      els.status.textContent = "Could not save the capture domain setting.";
     } else {
       els.status.hidden = true;
       els.status.textContent = "";
+    }
+
+    const domains = Array.from(new Set([...state.domains, ...(state.captureDomains || [])])).sort();
+    els.domainsDesc.textContent = state.captureDomains === null
+      ? "All API response domains are included until you choose a domain."
+      : "Only checked API response domains are captured and indexed.";
+    els.domainsAll.disabled = !connected || state.domainsBusy || state.captureDomains === null;
+    els.domainsList.replaceChildren();
+    els.domainsEmpty.hidden = domains.length > 0;
+    for (const domain of domains) {
+      const label = h("label", "domain-option");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.dataset.domain = domain;
+      checkbox.checked = state.captureDomains === null || state.captureDomains.includes(domain);
+      checkbox.disabled = !connected || state.domainsBusy;
+      checkbox.addEventListener("change", () => changeDomain(domain, checkbox.checked));
+      label.append(checkbox, h("span", null, domain));
+      els.domainsList.append(label);
     }
 
     let totalValues = 0;
@@ -146,6 +176,8 @@
       state.ruleCount = 0;
       state.pinCount = 0;
       state.captures = [];
+      state.domains = [];
+      state.captureDomains = null;
       render();
       return;
     }
@@ -160,6 +192,8 @@
         state.ruleCount = Array.isArray(response.mockRules) ? response.mockRules.length : 0;
         state.pinCount = Array.isArray(response.pins) ? response.pins.length : 0;
         state.captures = Array.isArray(response.captures) ? response.captures : [];
+        state.domains = Array.isArray(response.domains) ? response.domains : [];
+        state.captureDomains = Array.isArray(response.captureDomains) ? response.captureDomains : null;
       } else {
         state.connected = false;
         state.error = "unreachable";
@@ -167,6 +201,8 @@
         state.ruleCount = 0;
         state.pinCount = 0;
         state.captures = [];
+        state.domains = [];
+        state.captureDomains = null;
       }
     } catch {
       state.connected = false;
@@ -175,6 +211,8 @@
       state.ruleCount = 0;
       state.pinCount = 0;
       state.captures = [];
+      state.domains = [];
+      state.captureDomains = null;
     }
 
     const signature = JSON.stringify([
@@ -185,6 +223,9 @@
       state.ruleCount,
       state.pinCount,
       state.busy,
+      state.domainsBusy,
+      state.domains,
+      state.captureDomains,
       state.captures.map((c) => [c.id, c.url, c.method, c.status, c.valueCount, c.operationName, c.durationMs, c.time])
     ]);
     if (force || signature !== lastSignature) {
@@ -228,6 +269,44 @@
     state.busy = false;
     await refresh(true);
   }
+  async function changeDomain(domain, enabled) {
+    if (!state.connected || state.domainsBusy || state.tabId == null) return;
+    const selected = new Set(state.captureDomains === null ? state.domains : state.captureDomains);
+    if (enabled) selected.add(domain);
+    else selected.delete(domain);
+    await saveDomainSelection(Array.from(selected));
+  }
+
+  async function saveDomainSelection(domains) {
+    if (!state.connected || state.domainsBusy || state.tabId == null) return;
+    const selection = domains === null ? null : Array.from(new Set(domains)).sort();
+    state.domainsBusy = true;
+    render();
+    try {
+      if (selection === null) await chrome.storage.local.remove("avm:captureDomains");
+      else await chrome.storage.local.set({ "avm:captureDomains": selection });
+    } catch {
+      state.error = "settings";
+      state.domainsBusy = false;
+      render();
+      return;
+    }
+
+    state.captureDomains = selection;
+    try {
+      await chrome.tabs.sendMessage(state.tabId, { type: "avm:domains", domains: selection });
+    } catch {
+      state.error = "unreachable";
+      state.connected = false;
+    }
+    state.domainsBusy = false;
+    await refresh(true);
+  }
+
+  async function resetDomainSelection() {
+    await saveDomainSelection(null);
+  }
+
   async function clearScoped() {
     if (!state.connected || state.busy || state.tabId == null) return;
     state.busy = true;
@@ -246,6 +325,7 @@
   els.toggle.addEventListener("click", toggleInspect);
   els.mockClear.addEventListener("click", clearScoped);
   els.clearBtn.addEventListener("click", clearCaptures);
+  els.domainsAll.addEventListener("click", resetDomainSelection);
 
   refresh(true).then(() => {
     pollTimer = setInterval(() => refresh(false), 750);

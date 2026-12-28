@@ -19,7 +19,7 @@
       "48": "icons/icon48.png"
     }
   },
-  "permissions": ["activeTab"],
+  "permissions": ["activeTab", "storage"],
   "background": {
     "service_worker": "src/background.js"
   },

@@ -1034,7 +1034,9 @@ try {
       empty: document.getElementById("empty").hidden ? "" : document.getElementById("empty").textContent,
       toggleDisabled: document.getElementById("inspect-toggle").disabled,
       title: document.querySelector(".inspect-title").textContent,
-      description: document.querySelector(".inspect-desc").textContent
+      description: document.querySelector(".inspect-desc").textContent,
+      domain: document.querySelector("#domain-list input")?.dataset.domain || "",
+      domainChecked: document.querySelector("#domain-list input")?.checked || false
     })`);
     return info.items === 7 ? info : null;
   }, 8000);
@@ -1049,6 +1051,47 @@ try {
   fs.writeFileSync(popupShotPath, Buffer.from(popupShot.data, "base64"));
   console.log("  screenshot:", popupShotPath);
   console.log("  popup:", popupInfo.captures, "responses,", popupInfo.values, "values");
+  assert.ok(popupInfo.domain, "popup should list the observed API response domain");
+  assert.equal(popupInfo.domainChecked, true, "all API domains should be selected initially");
+
+  step("Filtering captured responses by API domain");
+  const domainCheckbox = `document.querySelector('#domain-list input[data-domain="${popupInfo.domain}"]')`;
+  const domainPoint = await centerOf(popup, domainCheckbox);
+  await clickAt(popup, domainPoint.x, domainPoint.y);
+  const filteredState = await waitFor("deselected domain captures removed", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.captureDomains && state.captureDomains.length === 0 && state.captures.length === 0 ? state : null;
+  }, 5000);
+  assert.equal(filteredState.captures.length, 0);
+  assert.deepEqual(await popup.evaluate(`chrome.storage.local.get("avm:captureDomains").then((items) => items["avm:captureDomains"])`), []);
+  await page.evaluate(`fetch("/api/profile").then((response) => response.json())`);
+  await sleep(350);
+  assert.equal((await sendToTab({ type: "avm:state" })).captures.length, 0, "unchecked API domains should not be captured");
+
+  await waitFor("domain checkbox to update", async () => {
+    return (await popup.evaluate(`document.querySelector('#domain-list input[data-domain="${popupInfo.domain}"]')?.checked === false`));
+  }, 4000);
+  const reenablePoint = await centerOf(popup, domainCheckbox);
+  await clickAt(popup, reenablePoint.x, reenablePoint.y);
+  await waitFor("domain re-enabled", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.captureDomains && state.captureDomains.includes(popupInfo.domain) ? state : null;
+  }, 5000);
+  await page.evaluate(`fetch("/api/profile").then((response) => response.json())`);
+  await waitFor("selected domain capture resumes", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.captures.length === 1 ? state : null;
+  }, 5000);
+  assert.deepEqual(
+    await popup.evaluate(`chrome.storage.local.get("avm:captureDomains").then((items) => items["avm:captureDomains"])`),
+    [popupInfo.domain]
+  );
+  const allDomainsPoint = await centerOf(popup, `document.getElementById("domains-all")`);
+  await clickAt(popup, allDomainsPoint.x, allDomainsPoint.y);
+  await waitFor("all-domain capture restored", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.captureDomains === null && state.captures.length === 1 ? state : null;
+  }, 5000);
 
   step("Toggling inspect ON from the popup");
   const togglePoint = await centerOf(popup, `document.getElementById("inspect-toggle")`);
@@ -1128,6 +1171,100 @@ try {
   }, 4000);
   assert.equal(pinnedDrawer.cards, 1);
   assert.equal(await page.evaluate(`document.getElementById("user-name").textContent`), "Maya Chen");
+
+  step("Keeping allowed pins when filtering away their capture");
+  await sendToTab({ type: "avm:inspect", enabled: false });
+  const clearedForPinFallback = await sendToTab({ type: "avm:clear" });
+  assert.equal(clearedForPinFallback.captures.length, 0);
+  assert.equal(clearedForPinFallback.pins.length, 1);
+  await page.evaluate(`window.postMessage({
+    source: "api-value-mapper",
+    kind: "capture",
+    capture: {
+      method: "GET",
+      url: "https://filtered.example.test/api/ignored",
+      status: 200,
+      responseText: JSON.stringify({ data: { ignored: "value" } }),
+      time: Date.now()
+    }
+  }, "*")`);
+  await waitFor("foreign-host capture observed", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.captures.some((capture) => capture.url.includes("filtered.example.test")) ? state : null;
+  }, 4000);
+  const allowedDomainConfig = JSON.stringify([popupInfo.domain]);
+  await popup.evaluate(`chrome.storage.local.set({ "avm:captureDomains": ${allowedDomainConfig} })`);
+  const pinAfterFiltering = await waitFor("allowed pin survives capture filtering", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.captureDomains.includes(popupInfo.domain) && state.captures.length === 0 && state.pins.length === 1 ? state : null;
+  }, 5000);
+  assert.equal(pinAfterFiltering.pins.length, 1);
+
+  const fallbackRefreshPoint = await centerOf(page, `document.getElementById("refresh-btn")`);
+  await clickAt(page, fallbackRefreshPoint.x, fallbackRefreshPoint.y);
+  await waitFor("fresh captures for retained pin", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.captures.length >= 5 && state.pins.length === 1 ? state : null;
+  }, 5000);
+  await sendToTab({ type: "avm:inspect", enabled: true });
+  const fallbackNamePoint = await centerOfText(page, `document.getElementById("user-name")`, "Maya");
+  await clickAt(page, fallbackNamePoint.x, fallbackNamePoint.y);
+  const fallbackPinnedDrawer = await waitFor("retained pin resolves against a fresh capture", async () => {
+    const info = await page.evaluate(`(() => {
+      const sr = document.querySelector("#avm-host").shadowRoot;
+      return { title: sr.querySelector(".d-section-title")?.textContent || "", cards: sr.querySelectorAll(".m-card").length };
+    })()`);
+    return /Pinned source · 1 of 1/.test(info.title) ? info : null;
+  }, 4000);
+  assert.equal(fallbackPinnedDrawer.cards, 1);
+
+  step("Dropping a filtered pin after its capture list is empty");
+  await sendToTab({ type: "avm:inspect", enabled: false });
+  const clearedForPinFilter = await sendToTab({ type: "avm:clear" });
+  assert.equal(clearedForPinFilter.captures.length, 0);
+  assert.equal(clearedForPinFilter.pins.length, 1);
+  await waitFor("popup reflects selected domain allowlist", async () => {
+    return popup.evaluate(`document.getElementById("domains-desc").textContent.startsWith("Only checked")`);
+  }, 4000);
+  await waitFor("selected domain checkbox", async () => {
+    return popup.evaluate(`document.querySelector('#domain-list input[data-domain="${popupInfo.domain}"]')?.checked === true`);
+  }, 4000);
+  const filteredPinPoint = await centerOf(popup, domainCheckbox);
+  await clickAt(popup, filteredPinPoint.x, filteredPinPoint.y);
+  const removedFilteredPin = await waitFor("pin removed for deselected domain", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.captureDomains.length === 0 && state.captures.length === 0 && state.pins.length === 0 ? state : null;
+  }, 5000);
+  assert.equal(removedFilteredPin.pins.length, 0);
+  const resetDomainsPoint = await centerOf(popup, `document.getElementById("domains-all")`);
+  await clickAt(popup, resetDomainsPoint.x, resetDomainsPoint.y);
+  await waitFor("all domains restored after pin filtering", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.captureDomains === null && state.pins.length === 0 ? state : null;
+  }, 5000);
+
+  const restorePinTestPoint = await centerOf(page, `document.getElementById("refresh-btn")`);
+  await clickAt(page, restorePinTestPoint.x, restorePinTestPoint.y);
+  await waitFor("captures restored after pin filtering", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.captures.length >= 5 ? state : null;
+  }, 5000);
+  await sendToTab({ type: "avm:inspect", enabled: true });
+  const repinNamePoint = await centerOfText(page, `document.getElementById("user-name")`, "Maya");
+  await clickAt(page, repinNamePoint.x, repinNamePoint.y);
+  const repinButtonPoint = await page.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    const btn = sr.querySelector(".m-card .pin-btn") || Array.from(sr.querySelectorAll(".m-card .copy-btn")).find((button) => button.textContent === "Pin this source");
+    if (!btn) return null;
+    const r = btn.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  assert.ok(repinButtonPoint, "pinning should be available again after removing the filtered pin");
+  await clickAt(page, repinButtonPoint.x, repinButtonPoint.y);
+  await waitFor("pin restored for bulk test", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.pins.length === 1 ? state : null;
+  }, 4000);
 
   step("Bulk mock all listed candidates and offer a deliberate reload");
   const unpinPoint = await page.evaluate(`(() => {

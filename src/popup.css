@@ -171,6 +171,50 @@ main {
   color: var(--muted);
 }
 
+.domains {
+  margin-top: 12px;
+}
+
+.domains-head {
+  margin: 0 0 3px;
+}
+
+.domains-desc,
+.domains-empty {
+  margin: 0 0 5px;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.domain-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 112px;
+  overflow-y: auto;
+}
+
+.domain-option {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 24px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font: 11px/1.35 var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.domain-option:hover {
+  background: var(--surface);
+}
+
+.domain-option input {
+  flex: none;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
 .status {
   margin-top: 10px;
   padding: 9px 11px;
