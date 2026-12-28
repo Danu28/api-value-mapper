@@ -795,8 +795,8 @@ try {
   assert.match(candidateDetails.candidates[0].explanation, /part of the API value/);
   assert.equal(candidateDetails.candidates[0].pageText, "“Maya”");
   assert.equal(candidateDetails.candidates[0].apiValue, '= "Maya Chen"');
-  assert.match(candidateDetails.rankHint, /Match type sets the score band/);
-  assert.match(candidateDetails.rankHint, /Not a probability/);
+  assert.match(candidateDetails.rankHint, /Match type sets the score band|Ambiguous value/);
+  assert.match(candidateDetails.rankHint, /not a probability/i);
 
   step("Expanding response JSON preview");
   const responsePreview = await page.evaluate(`(() => {

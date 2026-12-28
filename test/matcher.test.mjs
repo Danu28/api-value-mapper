@@ -281,3 +281,61 @@ test("sensitive and tracking query parameters do not affect contextual scores", 
   assert.equal(noisy.score, plain.score);
   assert.doesNotMatch(JSON.stringify(noisy.scoreSignals), /secret|token/i);
 });
+
+test("splitPath, getByPath and parentPath resolve nested paths", () => {
+  const json = { data: { orders: [{ id: "ORD-1", total: 10 }], "display-name": "Maya" } };
+  assert.deepEqual(AVM.splitPath("data.orders[0].total"), ["data", "orders", 0, "total"]);
+  assert.deepEqual(AVM.splitPath('data["display-name"]'), ["data", "display-name"]);
+  assert.deepEqual(AVM.splitPath("[0].id"), [0, "id"]);
+  assert.equal(AVM.getByPath(json, "data.orders[0].id"), "ORD-1");
+  assert.equal(AVM.getByPath(json, 'data["display-name"]'), "Maya");
+  assert.equal(AVM.parentPath("data.orders[0].total"), "data.orders[0]");
+  assert.equal(AVM.parentPath("name"), null);
+});
+
+test("recordContext returns sibling identity fields and excludes the matched leaf", () => {
+  const json = {
+    data: {
+      orders: [
+        { id: "ORD-1042", customer: "Maya Chen", total: 1249.5, status: "processing", active: true },
+        { id: "ORD-1043", customer: "Noah Patel", total: 1249.5, status: "pending", active: false }
+      ]
+    }
+  };
+  const context = AVM.recordContext(json, "data.orders[0].total");
+  const labels = context.map((entry) => entry.label);
+  assert.ok(labels.includes("id"));
+  assert.ok(labels.includes("customer"));
+  assert.ok(!labels.includes("total"));
+  assert.ok(context.some((entry) => entry.label === "id" && entry.value === "ORD-1042"));
+  assert.equal(AVM.recordContext(json, "data.orders[0]").length, 0);
+  assert.deepEqual(AVM.recordContext(json, "missing.path"), []);
+});
+
+test("record context disambiguates same-value candidates from different records", () => {
+  const json = {
+    data: {
+      orders: [
+        { id: "ORD-1042", customer: "Maya Chen", total: 1249.5, status: "processing" },
+        { id: "ORD-1043", customer: "Noah Patel", total: 1249.5, status: "pending" }
+      ]
+    }
+  };
+  const cap = capture("orders", json, { url: "https://shop.example.test/api/orders" });
+  const matches = search([cap], "$1,249.50");
+  assert.equal(matches.length, 2);
+
+  for (const match of matches) {
+    match.recordContext = AVM.recordContext(json, match.path);
+  }
+
+  const ranked = AVM.rankMatches(matches, {
+    pageUrl: "https://shop.example.test/orders",
+    contextText: "ORD-1042 Maya Chen processing",
+    visibleText: "$1,249.50"
+  });
+
+  assert.equal(ranked[0].path, "data.orders[0].total");
+  assert.ok(ranked[0].score > ranked[1].score);
+  assert.ok(ranked[0].scoreSignals.some((signal) => signal.label === "Same-record field matches UI context"));
+});

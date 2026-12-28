@@ -164,6 +164,150 @@
     return normalizeText(value).toLowerCase();
   }
 
+  const IDENTITY_KEY_RE =
+    /(^|[_-])(id|key|uuid|guid|name|title|label|email|slug|sku|code|type|status|state|username|handle)([_-]|$)|(^|[_-])(order|user|product|customer|item|account|invoice|ticket|plan)([_-]?)(id|name|number|no|code)$/i;
+
+  function splitPath(path) {
+    const out = [];
+    const src = String(path || "");
+    let i = 0;
+    let token = "";
+    const flush = () => {
+      if (token) {
+        out.push(token);
+        token = "";
+      }
+    };
+    while (i < src.length) {
+      const ch = src[i];
+      if (ch === ".") {
+        flush();
+        i++;
+        continue;
+      }
+      if (ch === "[") {
+        flush();
+        const close = src.indexOf("]", i + 1);
+        if (close === -1) {
+          out.push(src.slice(i + 1));
+          break;
+        }
+        const raw = src.slice(i + 1, close);
+        if (/^-?\d+$/.test(raw)) out.push(Number(raw));
+        else {
+          try {
+            out.push(JSON.parse(raw));
+          } catch {
+            out.push(raw.replace(/^"|"$/g, ""));
+          }
+        }
+        i = close + 1;
+        continue;
+      }
+      token += ch;
+      i++;
+    }
+    flush();
+    return out;
+  }
+
+  function getByPath(root, path) {
+    const segments = Array.isArray(path) ? path : splitPath(path);
+    let current = root;
+    for (const segment of segments) {
+      if (current == null) return undefined;
+      if (typeof segment === "number") {
+        if (!Array.isArray(current)) return undefined;
+        current = current[segment];
+      } else {
+        if (typeof current !== "object" || current === null) return undefined;
+        current = current[segment];
+      }
+    }
+    return current;
+  }
+
+  function parentPath(path) {
+    const segments = splitPath(path);
+    if (segments.length <= 1) return null;
+    let out = "";
+    for (const seg of segments.slice(0, -1)) out = joinPath(out, seg);
+    return out;
+  }
+
+  function recordContext(json, path, options) {
+    const opts = options || {};
+    const maxItems = opts.maxItems == null ? 4 : opts.maxItems;
+    const segments = splitPath(path);
+    if (!segments.length || json == null || typeof json !== "object") return [];
+    const parentSegs = segments.slice(0, -1);
+    const leafKey = segments[segments.length - 1];
+    const parent = parentSegs.length ? getByPath(json, parentSegs) : json;
+    if (!parent || typeof parent !== "object" || Array.isArray(parent)) return [];
+
+    const leafPath = String(path || "");
+    const candidates = [];
+    const push = (key, value) => {
+      if (candidates.length >= 24) return;
+      const type = typeof value;
+      if (type === "string") {
+        const normalized = normalizeText(value);
+        if (!normalized || normalized.length > 80) return;
+        if (NOISE_VALUES.has(normalized.toLowerCase())) return;
+        candidates.push({ key: String(key), value: normalized, type: "string" });
+        return;
+      }
+      if (type === "number" && Number.isFinite(value)) {
+        candidates.push({ key: String(key), value: String(value), type: "number" });
+        return;
+      }
+      if (type === "boolean") {
+        candidates.push({ key: String(key), value: value ? "true" : "false", type: "boolean" });
+      }
+    };
+
+    for (const key of Object.keys(parent)) {
+      if (String(key) === String(leafKey)) continue;
+      const value = parent[key];
+      if (value == null || typeof value === "object") continue;
+      push(key, value);
+    }
+
+    const scored = candidates.map((entry) => {
+      const key = entry.key;
+      let score = 0;
+      if (IDENTITY_KEY_RE.test(key)) score += 6;
+      if (/^(id|_id|uuid|guid|key)$/i.test(key)) score += 4;
+      if (/name|title|label|email|slug|sku|code/i.test(key)) score += 3;
+      if (/status|type|state|kind|role/i.test(key)) score += 2;
+      if (entry.type === "boolean") score -= 2;
+      if (entry.type === "number" && entry.value.replace(/^-/, "").length < 2) score -= 1;
+      if (contextTokens(entry.value).length > 0) score += 1;
+      return { entry, score };
+    });
+
+    scored.sort((a, b) => {
+      if (a.score !== b.score) return b.score - a.score;
+      return a.entry.key.length - b.entry.key.length;
+    });
+
+    const base = parentSegs.length ? parentSegs.reduce((acc, seg) => joinPath(acc, seg), "") : "";
+    const out = [];
+    for (const item of scored) {
+      if (out.length >= maxItems) break;
+      if (item.score < 0 && out.length >= 2) continue;
+      const pathForEntry = joinPath(base, item.entry.key);
+      if (pathForEntry === leafPath) continue;
+      out.push({
+        path: pathForEntry,
+        label: item.entry.key,
+        value: item.entry.value,
+        type: item.entry.type
+      });
+    }
+    return out;
+  }
+
   function rankMatches(matches, options) {
     const opts = options || {};
     const context = new Set(contextTokens(opts.contextText));
@@ -211,6 +355,29 @@
         .map(comparableValue);
       if (request.urlValues.some((value) => comparedValues.includes(comparableValue(value)))) {
         addSignal("Request URL contains the matched value", 2);
+      }
+
+      const record = Array.isArray(match.recordContext) ? match.recordContext : [];
+      if (record.length && context.size) {
+        let matchedFields = 0;
+        let points = 0;
+        for (const entry of record) {
+          const value = normalizeText(entry && entry.value);
+          if (!value) continue;
+          const valueTokens = contextTokens(value);
+          const valueComparable = comparableValue(value);
+          const visible = comparableValue(opts.visibleText || "");
+          const contextText = comparableValue(opts.contextText || "");
+          const exactInVisible = visible && valueComparable.length >= 2 && visible.indexOf(valueComparable) !== -1;
+          const exactInContext = !exactInVisible && contextText && valueComparable.length >= 2 && contextText.indexOf(valueComparable) !== -1;
+          const tokenOverlap = !exactInVisible && !exactInContext && valueTokens.length > 0 && overlapsContext(valueTokens, context);
+          if (exactInVisible || exactInContext || tokenOverlap) {
+            matchedFields++;
+            points += exactInVisible ? 4 : 3;
+            if (matchedFields >= 2) break;
+          }
+        }
+        if (points) addSignal("Same-record field matches UI context", Math.min(8, points));
       }
 
       return Object.assign({}, match, { score: Math.min(100, score), scoreSignals });
@@ -489,6 +656,10 @@
     createSearchIndex,
     findMatches,
     rankMatches,
-    canonicalNumber
+    canonicalNumber,
+    splitPath,
+    getByPath,
+    parentPath,
+    recordContext
   };
 });

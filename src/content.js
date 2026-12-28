@@ -500,6 +500,16 @@ code, pre { font-family: var(--mono); }
   letter-spacing: .06em; text-transform: uppercase;
 }
 .m-evidence-text { font: 11px/1.45 var(--mono); color: var(--fg); word-break: break-word; }
+.m-record {
+  margin-top: 8px; padding: 8px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 7px;
+}
+.m-record-list { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 4px; }
+.m-record-item { display: inline-flex; gap: 4px; min-width: 0; font: 11px/1.45 var(--mono); }
+.m-record-key { color: var(--muted); }
+.m-record-eq { color: var(--muted); }
+.m-record-value { color: var(--fg); word-break: break-word; }
+.tt-record { margin-top: 4px; color: var(--muted); font-size: 10px; line-height: 1.4; word-break: break-word; }
 .d-rank-hint { margin: -4px 0 8px; color: var(--muted); font-size: 11px; }
 .m-actions { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
 .copy-btn {
@@ -585,9 +595,10 @@ code, pre { font-family: var(--mono); }
     const ttValue = h("div", "tt-value");
     const ttMatchedText = h("div", "tt-matched-text");
     const ttMatch = h("div", "tt-match");
+    const ttRecord = h("div", "tt-record");
     const ttScore = h("div", "tt-score");
     const ttHint = h("div", "tt-hint", "Click for details");
-    tooltip.append(ttHead, ttPath, ttValue, ttMatchedText, ttMatch, ttScore, ttHint);
+    tooltip.append(ttHead, ttPath, ttValue, ttMatchedText, ttMatch, ttRecord, ttScore, ttHint);
     layer.append(hoverBox, tooltip);
 
     const banner = h("div", "banner");
@@ -632,6 +643,7 @@ code, pre { font-family: var(--mono); }
       ttValue,
       ttMatchedText,
       ttMatch,
+      ttRecord,
       ttScore,
       banner,
       bannerText,
@@ -871,6 +883,10 @@ code, pre { font-family: var(--mono); }
       const headerRow = table && table.querySelector("thead tr");
       const header = headerRow && headerRow.children[column];
       if (header) add(header.textContent);
+      for (const sibling of row.children) {
+        if (sibling === cell) continue;
+        add(sibling.textContent);
+      }
     }
 
     return parts.join(" ");
@@ -974,6 +990,9 @@ code, pre { font-family: var(--mono); }
       ? matchInfo.label + " · " + matchInfo.explanation
       : String(match.matchType || "");
     ui.ttScore.textContent = "Heuristic score " + match.score + "/100 · not a probability";
+    const recordText = formatRecordContext(match);
+    ui.ttRecord.textContent = recordText;
+    ui.ttRecord.style.display = recordText ? "block" : "none";
 
     const tooltip = ui.tooltip;
     tooltip.style.display = "block";
@@ -1087,6 +1106,27 @@ code, pre { font-family: var(--mono); }
     });
   }
 
+  function attachRecordContext(matches) {
+    if (!matches || !matches.length || !AVM.recordContext) return matches;
+    const captureById = new Map();
+    for (const match of matches) {
+      if (captureById.has(match.captureId)) continue;
+      const capture = captures.find((c) => c.id === match.captureId);
+      if (capture) captureById.set(match.captureId, capture);
+    }
+    for (const match of matches) {
+      const capture = captureById.get(match.captureId);
+      match.recordContext = capture ? AVM.recordContext(capture.json, match.path) : [];
+    }
+    return matches;
+  }
+
+  function formatRecordContext(match) {
+    const record = Array.isArray(match && match.recordContext) ? match.recordContext : [];
+    if (!record.length) return "";
+    return "Same record: " + record.map((entry) => entry.label + "=" + truncate(entry.value, 40)).join(" · ");
+  }
+
   function inspectSelectedText(selection) {
     const selectedText = AVM.normalizeText(selection.toString());
     if (!selectedText) return;
@@ -1101,6 +1141,7 @@ code, pre { font-family: var(--mono); }
       maxResults: 24,
       maxTextLength: 600
     });
+    attachRecordContext(rawMatches);
     const matches = AVM.rankMatches(rawMatches, {
       pageUrl: location.href,
       contextText,
@@ -1172,6 +1213,7 @@ code, pre { font-family: var(--mono); }
     const byKey = new Map();
     for (const text of texts) {
       const rawMatches = AVM.findMatches(text, index, { mode: matchMode, maxResults: 24, maxTextLength: 600 });
+      attachRecordContext(rawMatches);
       const ranked = AVM.rankMatches(rawMatches, { pageUrl: location.href, contextText, visibleText: text });
       for (const match of ranked) {
         match.pageText = text;
@@ -1333,6 +1375,24 @@ code, pre { font-family: var(--mono); }
     );
     evidence.append(pageText, apiValue);
     card.append(evidence);
+
+    const recordContext = Array.isArray(match.recordContext) ? match.recordContext : [];
+    if (recordContext.length) {
+      const record = h("div", "m-record");
+      record.append(h("span", "m-field-label", "Same record"));
+      const list = h("div", "m-record-list");
+      for (const entry of recordContext) {
+        const item = h("span", "m-record-item");
+        item.append(
+          h("span", "m-record-key", entry.label),
+          h("span", "m-record-eq", "="),
+          h("span", "m-record-value", truncate(String(entry.value), 60))
+        );
+        list.append(item);
+      }
+      record.append(list);
+      card.append(record);
+    }
 
     const metaParts = [formatClock(match.time)];
     if (capture.durationMs != null) metaParts.push(capture.durationMs + " ms");
@@ -1581,11 +1641,16 @@ code, pre { font-family: var(--mono); }
         h("div", "d-section-title", candidateLabel + (info.total > shown ? " · showing " + shown : ""))
       );
       if (info.total > 1) {
+        const firstValue = AVM.normalizeText(String(info.matches[0].value || "")).toLowerCase();
+        const sameValueCount = info.matches.filter((m) => AVM.normalizeText(String(m.value || "")).toLowerCase() === firstValue).length;
+        const ambiguous = sameValueCount > 1;
         section.append(
           h(
             "div",
             "d-rank-hint",
-            "Match type sets the score band; UI, JSON-path and request context add points. Not a probability. Ties prefer longer values, then newer responses."
+            ambiguous
+              ? "Ambiguous value (" + sameValueCount + " candidates share the same value). Same-record fields and nearby UI context help pick the right one. Score is heuristic, not a probability."
+              : "Match type sets the score band; UI, JSON-path, request, and same-record context add points. Not a probability. Ties prefer longer values, then newer responses."
           )
         );
       }
