@@ -1143,6 +1143,36 @@ try {
     return ui.reload && state.mockRules.length > 1 && /Added [1-9]\d* rules?/.test(ui.result) ? { ui, state } : null;
   }, 10000);
   assert.match(bulkResult.ui.result, /skipped/);
+  const bulkControlLayout = await page.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    const box = (el) => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, scrollWidth: el.scrollWidth, clientWidth: el.clientWidth }; };
+    return { drawer: box(sr.querySelector(".drawer")), action: box(sr.querySelector(".bulk-mock-btn")), result: box(sr.querySelector(".bulk-mock-result")), reload: box(sr.querySelector(".bulk-mock-reload")) };
+  })()`);
+  assert.ok(bulkControlLayout.result.top >= bulkControlLayout.action.bottom, "bulk result must not overlap its action");
+  assert.ok(bulkControlLayout.reload.top >= bulkControlLayout.result.bottom, "reload action must not overlap its result");
+  const bulkResultShot = await page.send("Page.captureScreenshot", { format: "png" });
+  fs.writeFileSync(path.join(artifactsDir, "bulk-mock-result.png"), Buffer.from(bulkResultShot.data, "base64"));
+  const originalViewport = await page.evaluate(`({ width: innerWidth, height: innerHeight })`);
+  await page.send("Emulation.setDeviceMetricsOverride", { width: 300, height: 720, deviceScaleFactor: 1, mobile: false });
+  const narrowLayout = await page.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    const rect = (el) => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom }; };
+    const drawer = sr.querySelector(".drawer").getBoundingClientRect();
+    const action = sr.querySelector(".bulk-mock-btn");
+    return {
+      viewWidth: innerWidth, drawerLeft: drawer.left, drawerRight: drawer.right,
+      action: { ...rect(action), scrollWidth: action.scrollWidth, clientWidth: action.clientWidth },
+      result: rect(sr.querySelector(".bulk-mock-result")),
+      reload: rect(sr.querySelector(".bulk-mock-reload"))
+    };
+  })()`);
+  assert.ok(narrowLayout.drawerLeft >= 0 && narrowLayout.drawerRight <= narrowLayout.viewWidth, "drawer must remain within a narrow viewport");
+  assert.ok(narrowLayout.action.scrollWidth <= narrowLayout.action.clientWidth, "bulk action text must wrap instead of overflow");
+  assert.ok(narrowLayout.result.top >= narrowLayout.action.bottom, "narrow bulk result must not overlap the action");
+  assert.ok(narrowLayout.reload.top >= narrowLayout.result.bottom, "narrow reload action must not overlap the result");
+  const narrowShot = await page.send("Page.captureScreenshot", { format: "png" });
+  fs.writeFileSync(path.join(artifactsDir, "bulk-mock-narrow.png"), Buffer.from(narrowShot.data, "base64"));
+  await page.send("Emulation.setDeviceMetricsOverride", { width: originalViewport.width, height: originalViewport.height, deviceScaleFactor: 1, mobile: false });
   assert.equal(await page.evaluate(`document.getElementById("user-name").textContent`), "Maya Chen", "bulk setup must not reload the page automatically");
   const bulkReloadPoint = await page.evaluate(`(() => {
     const button = document.querySelector("#avm-host").shadowRoot.querySelector(".bulk-mock-reload");

@@ -632,9 +632,9 @@ code, pre { font-family: var(--mono); }
 .drawer {
   position: fixed; top: 12px; right: 12px; width: 390px;
   height: min(760px, calc(100vh - 24px));
-  min-width: min(280px, calc(100vw - 16px));
+  min-width: min(280px, calc(100vw - 24px));
   min-height: min(220px, calc(100vh - 16px));
-  max-width: calc(100vw - 16px); max-height: calc(100vh - 16px);
+  max-width: calc(100vw - 24px); max-height: calc(100vh - 16px);
   display: flex; flex-direction: column;
   background: var(--bg); border: 1px solid var(--border); border-radius: 14px;
   box-shadow: var(--shadow); pointer-events: auto; z-index: 3; overflow: hidden;
@@ -748,6 +748,18 @@ code, pre { font-family: var(--mono); }
 .m-record-value { color: var(--fg); word-break: break-word; }
 .tt-record { margin-top: 4px; color: var(--muted); font-size: 10px; line-height: 1.4; word-break: break-word; }
 .d-rank-hint { margin: -4px 0 8px; color: var(--muted); font-size: 11px; }
+.bulk-mock-controls {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
+  max-width: 100%; margin: 8px 0 12px;
+}
+.bulk-mock-controls .copy-btn { max-width: 100%; white-space: normal; text-align: left; }
+.bulk-mock-btn, .bulk-mock-reload { border-color: var(--accent); color: var(--accent); }
+.bulk-mock-result {
+  width: 100%; margin: 0; padding: 7px 9px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--surface); color: var(--muted);
+  font-size: 11px; line-height: 1.45; overflow-wrap: anywhere;
+}
+.copy-btn:disabled { opacity: .55; cursor: default; }
 .m-actions { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
 .copy-btn {
   border: 1px solid var(--border); background: var(--surface); border-radius: 6px;
@@ -1993,6 +2005,7 @@ code, pre { font-family: var(--mono); }
       }
       if (!info.pinned && info.total > 1) {
         const listedMatches = info.matches.slice(0, DRAWER_MATCH_LIMIT);
+        const bulkControls = h("div", "bulk-mock-controls");
         const bulkBtn = h("button", "copy-btn bulk-mock-btn", "Mock all listed candidates (" + listedMatches.length + ")");
         bulkBtn.type = "button";
         bulkBtn.disabled = bulkMockInProgress;
@@ -2012,23 +2025,24 @@ code, pre { font-family: var(--mono); }
           updateBanner();
           if (!drawer.hidden && lastDrawerInfo === info) renderDrawer({ ...info, bulkMockResult: result });
         });
-        section.append(bulkBtn);
-      }
-      if (info.bulkMockResult) {
-        const result = info.bulkMockResult;
-        section.append(
-          h(
-            "div",
-            "d-rank-hint bulk-mock-result",
-            "Added " + result.added + (result.added === 1 ? " rule" : " rules") + "; skipped " + result.skipped + "; failed " + result.failed + "."
-          )
-        );
-        if (result.added > 0) {
-          const reloadBtn = h("button", "copy-btn bulk-mock-reload", "Reload page to apply");
-          reloadBtn.type = "button";
-          reloadBtn.addEventListener("click", () => location.reload());
-          section.append(reloadBtn);
+        bulkControls.append(bulkBtn);
+        if (info.bulkMockResult) {
+          const result = info.bulkMockResult;
+          bulkControls.append(
+            h(
+              "div",
+              "bulk-mock-result",
+              "Added " + result.added + (result.added === 1 ? " rule" : " rules") + "; skipped " + result.skipped + "; failed " + result.failed + "."
+            )
+          );
+          if (result.added > 0) {
+            const reloadBtn = h("button", "copy-btn bulk-mock-reload", "Reload page to apply");
+            reloadBtn.type = "button";
+            reloadBtn.addEventListener("click", () => location.reload());
+            bulkControls.append(reloadBtn);
+          }
         }
+        section.append(bulkControls);
       }
       const list = h("div", "d-matches");
       for (const match of info.matches.slice(0, DRAWER_MATCH_LIMIT)) {
