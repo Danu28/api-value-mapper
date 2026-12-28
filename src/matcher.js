@@ -25,6 +25,7 @@
 
   const TIER_RANK = { exact: 0, case: 1, substring: 2, numeric: 3 };
   const MATCH_SCORE_BASE = { exact: 76, case: 51, substring: 26, numeric: 1 };
+  const MATCH_SCORE_MAX = { exact: 100, case: 75, substring: 50, numeric: 25 };
   const NON_CONTEXT_WORDS = new Set([
     "api", "data", "edge", "edges", "item", "items", "list", "node", "nodes", "payload",
     "record", "records", "response", "result", "results"
@@ -335,35 +336,33 @@
     };
 
     const ranked = (matches || []).map((match) => {
-      let score = MATCH_SCORE_BASE[match.matchType] || 1;
       const scoreSignals = [];
-      const addSignal = (label, points) => {
-        score += points;
-        scoreSignals.push({ label, points });
+      const addSignal = (label, points, priority) => {
+        if (points > 0) scoreSignals.push({ label, points, priority });
       };
       const request = requestFor(match.url);
 
       if (pageOrigin && pageOrigin !== "null" && request.origin === pageOrigin) {
-        addSignal("Same page origin", 6);
+        addSignal("Same page origin", 6, 7);
       }
 
       const pathTokens = contextTokens(match.path);
       const leaf = pathTokens.length ? pathTokens[pathTokens.length - 1] : "";
-      if (leaf && overlapsContext([leaf], context)) addSignal("Response key aligns with UI context", 8);
+      if (leaf && overlapsContext([leaf], context)) addSignal("Response key aligns with UI context", 8, 2);
 
       const otherPathTokens = Array.from(new Set(pathTokens)).filter((token) => token !== leaf);
       const pathOverlapCount = otherPathTokens.filter((token) => overlapsContext([token], context)).length;
       const pathPoints = Math.min(4, pathOverlapCount * 2);
-      if (pathPoints) addSignal("Other response path keys align with UI context", pathPoints);
+      if (pathPoints) addSignal("Other response path keys align with UI context", pathPoints, 3);
 
-      if (overlapsContext(request.pathTokens, context)) addSignal("Request route aligns with UI context", 2);
-      if (overlapsContext(request.queryKeyTokens, context)) addSignal("Query parameter name aligns with UI context", 2);
+      if (overlapsContext(request.pathTokens, context)) addSignal("Request route aligns with UI context", 2, 5);
+      if (overlapsContext(request.queryKeyTokens, context)) addSignal("Query parameter name aligns with UI context", 2, 6);
 
       const comparedValues = [opts.visibleText, match.matchedText, match.value]
         .filter((value) => value != null && value !== "")
         .map(comparableValue);
       if (request.urlValues.some((value) => comparedValues.includes(comparableValue(value)))) {
-        addSignal("Request URL contains the matched value", 2);
+        addSignal("Request URL contains the matched value", 2, 4);
       }
 
       const record = Array.isArray(match.recordContext) ? match.recordContext : [];
@@ -386,15 +385,31 @@
             if (matchedFields >= 2) break;
           }
         }
-        if (points) addSignal("Same-record field matches UI context", Math.min(8, points));
+        if (points) addSignal("Same-record field matches UI context", Math.min(8, points), 1);
       }
 
-      return Object.assign({}, match, { score: Math.min(100, score), scoreSignals });
+      const tier = TIER_RANK[match.matchType] == null ? TIER_RANK.numeric : TIER_RANK[match.matchType];
+      const baseScore = MATCH_SCORE_BASE[match.matchType] == null ? MATCH_SCORE_BASE.numeric : MATCH_SCORE_BASE[match.matchType];
+      const maxScore = MATCH_SCORE_MAX[match.matchType] == null ? MATCH_SCORE_MAX.numeric : MATCH_SCORE_MAX[match.matchType];
+      scoreSignals.sort((a, b) => a.priority - b.priority);
+
+      let score = baseScore;
+      let availablePoints = maxScore - baseScore;
+      const creditedSignals = [];
+      for (const signal of scoreSignals) {
+        const points = Math.min(signal.points, availablePoints);
+        if (points <= 0) continue;
+        score += points;
+        availablePoints -= points;
+        creditedSignals.push({ label: signal.label, points });
+      }
+
+      return Object.assign({}, match, { tier, score, scoreSignals: creditedSignals });
     });
 
     ranked.sort((a, b) => {
-      if (a.score !== b.score) return b.score - a.score;
       if (a.tier !== b.tier) return a.tier - b.tier;
+      if (a.score !== b.score) return b.score - a.score;
       const aLength = String(a.value).length;
       const bLength = String(b.value).length;
       if (aLength !== bLength) return bLength - aLength;
@@ -403,6 +418,29 @@
       return String(a.path || "").length - String(b.path || "").length;
     });
     return ranked;
+  }
+
+  // Input is ranked; the first capture becomes the representative for each source.
+  function groupMatchesBySource(matches) {
+    const groups = new Map();
+    for (const match of matches || []) {
+      if (!match) continue;
+      const key = JSON.stringify([match.method || "", match.url || "", match.path || ""]);
+      let group = groups.get(key);
+      if (!group) {
+        group = Object.assign({}, match, { sourceCaptureCount: 0, sourceValueVariants: [] });
+        groups.set(key, group);
+      }
+      group.sourceCaptureCount++;
+      const valueType = match.valueType || typeof match.value;
+      let variant = group.sourceValueVariants.find((entry) => entry.valueType === valueType && entry.value === match.value);
+      if (!variant) {
+        variant = { value: match.value, valueType, count: 0 };
+        group.sourceValueVariants.push(variant);
+      }
+      variant.count++;
+    }
+    return Array.from(groups.values());
   }
 
   function pushToMap(map, key, value) {
@@ -670,6 +708,7 @@
     appendToSearchIndex,
     findMatches,
     rankMatches,
+    groupMatchesBySource,
     canonicalNumber,
     splitPath,
     getByPath,

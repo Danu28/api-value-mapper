@@ -724,6 +724,13 @@ try {
   // ---------------------------------------------------------------------------
   // 5. Exact text match + response preview + copy button
   // ---------------------------------------------------------------------------
+  step("Capturing a repeated profile response for source grouping");
+  await page.evaluate("fetch('/api/profile', { cache: 'no-store' }).then((response) => response.json())");
+  await waitFor("second profile response captured", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.captures.filter((capture) => capture.method === "GET" && new URL(capture.url).pathname === "/api/profile").length >= 2;
+  }, 4000);
+
   step("Hovering and clicking a partial customer name");
   const namePoint = await centerOfText(page, `document.querySelector('tr[data-order-id="ORD-1042"] .customer-name')`, "Maya");
   await hoverAt(page, namePoint.x, namePoint.y);
@@ -771,7 +778,8 @@ try {
         pageText: card.querySelectorAll(".m-evidence-text")[0].textContent,
         apiValue: card.querySelectorAll(".m-evidence-text")[1].textContent,
         score: Number(card.querySelector(".m-score-value").textContent.replace("/100", "")),
-        scoreSignals: card.querySelector(".m-score-signals").textContent
+        scoreSignals: card.querySelector(".m-score-signals").textContent,
+        sourceSummary: card.querySelector(".m-source-variants summary")?.textContent || ""
       })),
       rankHint: sr.querySelector(".d-rank-hint") ? sr.querySelector(".d-rank-hint").textContent : ""
     };
@@ -791,6 +799,15 @@ try {
     Array.from(new Set(candidateDetails.candidates.map((candidate) => candidate.url))).sort(),
     ["/api/orders?status=all", "/api/profile"]
   );
+  const profileCandidates = candidateDetails.candidates.filter((candidate) => candidate.url === "/api/profile");
+  assert.ok(profileCandidates.length > 0);
+  assert.equal(
+    new Set(profileCandidates.map((candidate) => candidate.path)).size,
+    profileCandidates.length,
+    "each repeated profile URL/path should render once"
+  );
+  assert.ok(profileCandidates.every((candidate) => /2 captures/.test(candidate.sourceSummary)));
+  assert.ok(profileCandidates.some((candidate) => /Maya Chen/.test(candidate.sourceSummary)));
   assert.equal(candidateDetails.candidates[0].reason, "partial text match");
   assert.match(candidateDetails.candidates[0].explanation, /part of the API value/);
   assert.equal(candidateDetails.candidates[0].pageText, "“Maya”");
@@ -943,7 +960,7 @@ try {
     const state = await sendToTab({ type: "avm:state" });
     return state.captures.some((c) => c.url.includes("/api/orders?status=shipped")) ? state : null;
   }, 5000);
-  assert.equal(state2.captures.length, 6);
+  assert.equal(state2.captures.length, 7);
   console.log("  captured after filter:", state2.captures.length);
   step("Verifying a rejected fetch is forwarded unchanged");
   const rejection = await page.evaluate(`(async () => {
@@ -959,13 +976,13 @@ try {
   })()`);
   assert.equal(rejection, "AbortError", "the fetch wrapper must forward rejections unchanged");
   const stateAfterAbort = await sendToTab({ type: "avm:state" });
-  assert.equal(stateAfterAbort.captures.length, 6, "a rejected fetch should not produce a capture");
+  assert.equal(stateAfterAbort.captures.length, 7, "a rejected fetch should not produce a capture");
 
   const badgeBefore = await waitFor("badge to show capture count", async () => {
     const text = await sw.evaluate(`chrome.action.getBadgeText({ tabId: ${demoTabId} })`);
-    return text === "6" ? text : null;
+    return text === "7" ? text : null;
   }, 4000);
-  assert.equal(badgeBefore, "6");
+  assert.equal(badgeBefore, "7");
 
   // ---------------------------------------------------------------------------
   // 9. Popup: list captures, toggle inspect, clear captures
@@ -1008,7 +1025,7 @@ try {
     await waitFor("popup reload", async () => (await popup.evaluate(`document.readyState === "complete" && !!document.getElementById("inspect-toggle")`)));
   }
 
-  const popupInfo = await waitFor("popup to show 6 responses", async () => {
+  const popupInfo = await waitFor("popup to show 7 responses", async () => {
     const info = await popup.evaluate(`({
       captures: document.getElementById("stat-captures").textContent,
       values: document.getElementById("stat-values").textContent,
@@ -1019,9 +1036,9 @@ try {
       title: document.querySelector(".inspect-title").textContent,
       description: document.querySelector(".inspect-desc").textContent
     })`);
-    return info.items === 6 ? info : null;
+    return info.items === 7 ? info : null;
   }, 8000);
-  assert.equal(popupInfo.captures, "6");
+  assert.equal(popupInfo.captures, "7");
   assert.equal(popupInfo.status, "");
   assert.equal(popupInfo.toggleDisabled, false);
   assert.equal(popupInfo.title, "Select mode");

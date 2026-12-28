@@ -711,6 +711,13 @@ code, pre { font-family: var(--mono); }
 .m-eq { color: var(--muted); flex: none; }
 .m-val { word-break: break-all; color: var(--fg); }
 .m-meta { margin-top: 6px; font-size: 11px; color: var(--muted); word-break: break-word; }
+.m-source-variants {
+  margin-top: 8px; padding: 7px 8px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 7px;
+}
+.m-source-variants summary { color: var(--muted); font-size: 10px; cursor: pointer; }
+.m-source-variant-list { display: grid; gap: 3px; margin-top: 5px; }
+.m-source-variant { font: 11px/1.45 var(--mono); color: var(--fg); word-break: break-word; }
 .m-score { margin-top: 8px; display: flex; align-items: baseline; gap: 6px; }
 .m-score-label { color: var(--muted); font-size: 10px; }
 .m-score-value { margin-left: auto; color: var(--accent); font: 700 12px/1.4 var(--mono); }
@@ -1407,12 +1414,13 @@ code, pre { font-family: var(--mono); }
       maxTextLength: 600
     });
     attachRecordContext(rawMatches);
-    const matches = AVM.rankMatches(rawMatches, {
+    const rankedMatches = AVM.rankMatches(rawMatches, {
       pageUrl: location.href,
       contextText: pinContext,
       visibleText: searchText
     });
-    for (const match of matches) match.pageText = searchText;
+    for (const match of rankedMatches) match.pageText = searchText;
+    const matches = AVM.groupMatchesBySource(rankedMatches);
     const pin = pins.get(pinKey);
     const pinnedMatch = pin ? resolvePinnedMatch(pin, pinContext, searchText) : null;
     renderDrawer({
@@ -1490,7 +1498,7 @@ code, pre { font-family: var(--mono); }
         }
       }
     }
-    return Array.from(byKey.values()).sort((a, b) => {
+    const ordered = Array.from(byKey.values()).sort((a, b) => {
       if (a.score !== b.score) return b.score - a.score;
       if (a.tier !== b.tier) return a.tier - b.tier;
       const aLength = String(a.value).length;
@@ -1498,6 +1506,7 @@ code, pre { font-family: var(--mono); }
       if (aLength !== bLength) return bLength - aLength;
       return (b.time || 0) - (a.time || 0);
     });
+    return AVM.groupMatchesBySource(ordered);
   }
 
   function findMatchesForElement(el, textOverride, mode) {
@@ -1665,6 +1674,28 @@ code, pre { font-family: var(--mono); }
     );
     evidence.append(pageText, apiValue);
     card.append(evidence);
+
+    if (match.sourceCaptureCount > 1) {
+      const variants = match.sourceValueVariants || [];
+      const visibleVariants = variants.slice(0, 3).map((variant) =>
+        formatValueDisplay(variant) + (variant.count > 1 ? " ×" + variant.count : "")
+      );
+      const omittedValues = Math.max(0, variants.length - visibleVariants.length);
+      const countLabel = variants.length === 1 ? "distinct value" : "distinct values";
+      const sourceDetails = h("details", "m-source-variants");
+      const summaryText =
+        "Same source · " + match.sourceCaptureCount + " captures · " + variants.length + " " + countLabel +
+        (visibleVariants.length ? ": " + visibleVariants.join(" · ") : "") +
+        (omittedValues ? " · +" + omittedValues + " more" : "");
+      sourceDetails.append(h("summary", null, summaryText));
+      const variantList = h("div", "m-source-variant-list");
+      for (const variant of variants) {
+        const count = variant.count + (variant.count === 1 ? " capture" : " captures");
+        variantList.append(h("div", "m-source-variant", formatValueDisplay(variant) + " · " + count));
+      }
+      sourceDetails.append(variantList);
+      card.append(sourceDetails);
+    }
 
     const recordContext = Array.isArray(match.recordContext) ? match.recordContext : [];
     if (recordContext.length) {
@@ -1967,8 +1998,8 @@ code, pre { font-family: var(--mono); }
       const candidateLabel = info.pinned
         ? "Pinned source · 1 of 1"
         : info.total === 1
-          ? "1 candidate match"
-          : info.total + " candidate matches";
+          ? "1 candidate source"
+          : info.total + " candidate sources";
       section.append(
         h("div", "d-section-title", candidateLabel + (info.total > shown ? " · showing " + shown : ""))
       );

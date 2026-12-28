@@ -176,6 +176,26 @@ test("same capture and path is deduplicated, keeping the strongest match type", 
   assert.equal(formatted[0].matchType, "numeric");
 });
 
+test("groupMatchesBySource collapses repeated captures while preserving distinct values", () => {
+  const url = "https://shop.example.test/api/profile";
+  const grouped = AVM.groupMatchesBySource([
+    { captureId: "newest", method: "GET", url, path: "user.name", value: "Maya Chen", valueType: "string", score: 90 },
+    { captureId: "older", method: "GET", url, path: "user.name", value: "Maya Chen", valueType: "string", score: 80 },
+    { captureId: "variant", method: "GET", url, path: "user.name", value: "Maya Chen Jr", valueType: "string", score: 70 },
+    { captureId: "post", method: "POST", url, path: "user.name", value: "Maya Chen", valueType: "string", score: 60 }
+  ]);
+
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].captureId, "newest");
+  assert.equal(grouped[0].sourceCaptureCount, 3);
+  assert.deepEqual(grouped[0].sourceValueVariants, [
+    { value: "Maya Chen", valueType: "string", count: 2 },
+    { value: "Maya Chen Jr", valueType: "string", count: 1 }
+  ]);
+  assert.equal(grouped[1].captureId, "post");
+  assert.equal(grouped[1].sourceCaptureCount, 1);
+});
+
 test("annotate mode skips short/noisy matches that inspect mode reports", () => {
   const cap = capture("c1", { status: "ok", code: "abc", flag: "true", word: "abcd" });
   assert.equal(search([cap], "ok", { mode: "annotate" }).length, 0);
@@ -221,21 +241,36 @@ test("context scores prefer matching origin, response path and request route", (
   assert.deepEqual(
     ranked[0].scoreSignals.map((signal) => signal.label),
     [
-      "Same page origin",
       "Response key aligns with UI context",
       "Other response path keys align with UI context",
+      "Request URL contains the matched value",
       "Request route aligns with UI context",
       "Query parameter name aligns with UI context",
-      "Request URL contains the matched value"
+      "Same page origin"
     ]
   );
 });
 
-test("match tier score bands cannot be overturned by URL context", () => {
+test("match type score bands never overlap under maximum context", () => {
+  const contextualUrl = "https://shop.example.test/api/orders/42?orderId=42";
+  const recordContext = [
+    { label: "customer", value: "Maya Chen" },
+    { label: "status", value: "active" }
+  ];
+  const common = {
+    path: "data.orders[0].total",
+    value: "42",
+    matchedText: "42",
+    time: 1,
+    recordContext
+  };
   const ranked = AVM.rankMatches(
     [
+      { ...common, captureId: "numeric", matchType: "numeric", tier: 3, url: contextualUrl },
+      { ...common, captureId: "substring", matchType: "substring", tier: 2, url: contextualUrl },
+      { ...common, captureId: "case", matchType: "case", tier: 1, url: contextualUrl },
       {
-        captureId: "vendor",
+        captureId: "exact",
         matchType: "exact",
         tier: 0,
         path: "other.value",
@@ -243,24 +278,17 @@ test("match tier score bands cannot be overturned by URL context", () => {
         matchedText: "42",
         url: "https://metrics.example.test/events",
         time: 1
-      },
-      {
-        captureId: "app",
-        matchType: "numeric",
-        tier: 3,
-        path: "data.orders[0].id",
-        value: "42",
-        matchedText: "42",
-        url: "https://shop.example.test/api/orders/42?orderId=42",
-        time: 99
       }
     ],
-    { pageUrl: "https://shop.example.test/orders", contextText: "order id", visibleText: "42" }
+    {
+      pageUrl: "https://shop.example.test/orders",
+      contextText: "order total Maya Chen active",
+      visibleText: "42"
+    }
   );
 
-  assert.equal(ranked[0].captureId, "vendor");
-  assert.ok(ranked[0].score >= 76);
-  assert.ok(ranked[1].score <= 25);
+  assert.deepEqual(ranked.map((match) => match.matchType), ["exact", "case", "substring", "numeric"]);
+  assert.deepEqual(ranked.map((match) => match.score), [76, 75, 50, 25]);
 });
 
 test("sensitive and tracking query parameters do not affect contextual scores", () => {
