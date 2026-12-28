@@ -73,6 +73,7 @@ The demo exercises five data sources: `fetch` JSON, filtered `fetch` via query s
 -- Identical values in multiple responses/paths produce multiple candidates. The drawer orders them by heuristic score and shows same-record sibling fields to help disambiguate; longer API values and newer captures break ties. When the same value is still ambiguous, the drawer labels it as ambiguous.
 - Captures live in the page's content script, so a full reload resets them. Tabs opened before installing/reloading the extension need a reload before the popup can attach.
 - Select mode blocks page mouse actions and `Esc` so clicks cannot activate the page underneath. It evaluates only the hovered element, so large pages do not need a full-page scan. Disable Select mode to interact normally.
+- The fetch/XHR wrappers pass requests through unchanged and never bypass a page's Content Security Policy. If a page's own request violates its `connect-src`, the browser's blocked-request error can show `apiValueMapperFetch` in the stack because the pass-through wrapper is on the call path; the same request fails with the extension disabled.
 
 ## Tests
 

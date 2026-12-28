@@ -945,6 +945,21 @@ try {
   }, 5000);
   assert.equal(state2.captures.length, 6);
   console.log("  captured after filter:", state2.captures.length);
+  step("Verifying a rejected fetch is forwarded unchanged");
+  const rejection = await page.evaluate(`(async () => {
+    const controller = new AbortController();
+    const promise = fetch("/api/orders?status=all", { signal: controller.signal });
+    controller.abort();
+    try {
+      await promise;
+      return "resolved";
+    } catch (error) {
+      return error && error.name;
+    }
+  })()`);
+  assert.equal(rejection, "AbortError", "the fetch wrapper must forward rejections unchanged");
+  const stateAfterAbort = await sendToTab({ type: "avm:state" });
+  assert.equal(stateAfterAbort.captures.length, 6, "a rejected fetch should not produce a capture");
 
   const badgeBefore = await waitFor("badge to show capture count", async () => {
     const text = await sw.evaluate(`chrome.action.getBadgeText({ tabId: ${demoTabId} })`);
