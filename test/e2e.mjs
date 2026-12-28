@@ -1078,6 +1078,39 @@ try {
   const badge = await sw.evaluate(`chrome.action.getBadgeText({ tabId: ${demoTabId} })`);
   assert.equal(badge, "", "badge should be empty after clearing captures");
 
+  step("Opt-in unique-value mocks produce a 1-of-1 match with original provenance");
+  const mockOffState = await sendToTab({ type: "avm:state" });
+  assert.equal(mockOffState.mockEnabled, false);
+  const mockOnState = await sendToTab({ type: "avm:mock", enabled: true });
+  assert.equal(mockOnState.mockEnabled, true);
+  const mockRefreshPoint = await centerOf(page, `document.getElementById("refresh-btn")`);
+  await clickAt(page, mockRefreshPoint.x, mockRefreshPoint.y);
+  await waitFor("mocked user name to render", async () => {
+    const text = await page.evaluate(`document.getElementById("user-name").textContent`);
+    return /^U\d{3}-Maya Chen$/.test(text);
+  }, 5000);
+  await sendToTab({ type: "avm:inspect", enabled: true });
+  const bannerMockText = await page.evaluate(`document.querySelector("#avm-host").shadowRoot.querySelector(".banner-mock").textContent`);
+  assert.equal(bannerMockText, "Unique mocks: On");
+  const mockedNamePoint = await centerOfText(page, `document.getElementById("user-name")`, "U");
+  await clickAt(page, mockedNamePoint.x, mockedNamePoint.y);
+  const mockDrawer = await waitFor("mocked drawer", async () => {
+    const info = await page.evaluate(`(() => {
+      const sr = document.querySelector("#avm-host").shadowRoot;
+      const cards = Array.from(sr.querySelectorAll(".m-card"));
+      return {
+        hidden: sr.querySelector(".drawer").hidden,
+        candidates: cards.length,
+        apiValue: cards[0] ? cards[0].querySelectorAll(".m-evidence-text")[1].textContent : ""
+      };
+    })()`);
+    return !info.hidden && info.candidates > 0 && /original/.test(info.apiValue) ? info : null;
+  }, 5000);
+  assert.equal(mockDrawer.candidates, 1);
+  assert.match(mockDrawer.apiValue, /^= "U\d{3}-Maya Chen" · original "Maya Chen"$/);
+  const mockOffAgain = await sendToTab({ type: "avm:mock", enabled: false });
+  assert.equal(mockOffAgain.mockEnabled, false);
+
   console.log("\nE2E PASSED");
 } catch (error) {
   console.error("\nE2E FAILED:", error && error.stack ? error.stack : error);

@@ -24,6 +24,9 @@
         </div>
 
         <div class="topbar-right">
+          <button class="icon-btn" id="stress-btn" type="button" title="Fire 120 overlapping API calls">
+            Stress test
+          </button>
           <button class="icon-btn" id="refresh-btn" type="button" title="Refresh dashboard data">
             Refresh data
           </button>
@@ -148,6 +151,29 @@
           </p>
         </aside>
       </div>
+
+      <section class="card stress-card" id="stress-panel" hidden aria-label="Stress test results">
+        <div class="card-head">
+          <div>
+            <h2>Duplicate-value stress set</h2>
+            <p class="card-sub">120 calls to <code>/api/stress</code> · shared owners, statuses and amounts</p>
+          </div>
+          <span class="pill" id="stress-count">–</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Ticket (unique)</th>
+                <th>Owner (shared)</th>
+                <th>Status (shared)</th>
+                <th class="num">Amount (shared)</th>
+              </tr>
+            </thead>
+            <tbody id="stress-body"></tbody>
+          </table>
+        </div>
+      </section>
     </div>
 
     <script src="/demo.js"></script>

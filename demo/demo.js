@@ -167,6 +167,40 @@
   function loadAll() {
     return Promise.allSettled([loadProfile(), loadOrders(), loadProduct(), loadTeam(), loadAnnouncement()]);
   }
+  async function loadStress() {
+    const button = $("stress-btn");
+    button.disabled = true;
+    button.textContent = "Stress running…";
+    $("stress-panel").hidden = false;
+    $("stress-count").textContent = "Loading…";
+    const requests = [];
+    for (let batch = 0; batch < 12; batch++) {
+      for (let slot = 0; slot < 10; slot++) {
+        requests.push(
+          fetch("/api/stress?b=" + batch + "&s=" + slot)
+            .then((response) => response.json())
+            .catch(() => null)
+        );
+      }
+    }
+    const payloads = (await Promise.all(requests)).filter(Boolean);
+    $("stress-count").textContent = payloads.length + " calls";
+    button.textContent = "Stress loaded";
+    const body = $("stress-body");
+    body.replaceChildren();
+    for (const payload of payloads.slice(0, 24)) {
+      const record = payload.record;
+      const row = el("tr");
+      row.append(el("td", "order-id", record.ticket));
+      row.append(el("td", null, record.owner));
+      row.append(el("td", null, record.status));
+      const amountCell = el("td", "num", usd.format(record.amount));
+      amountCell.dataset.testid = "stress-amount";
+      row.append(amountCell);
+      body.append(row);
+    }
+  }
+
 
   document.querySelectorAll(".filter").forEach((button) => {
     button.addEventListener("click", () => {
@@ -181,6 +215,8 @@
     $("refresh-count").textContent = String(refreshCount);
     loadAll();
   });
+
+  $("stress-btn").addEventListener("click", loadStress);
 
   loadAll();
 })();

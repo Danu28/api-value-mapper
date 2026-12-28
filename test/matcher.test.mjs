@@ -339,3 +339,49 @@ test("record context disambiguates same-value candidates from different records"
   assert.ok(ranked[0].score > ranked[1].score);
   assert.ok(ranked[0].scoreSignals.some((signal) => signal.label === "Same-record field matches UI context"));
 });
+
+const AVM_MOCK = require("../src/mock.js");
+
+test("mockUniqueValues preserves types and maps originals by path", () => {
+  const original = {
+    data: {
+      orders: [
+        { owner: "Maya Chen", total: 1249.5, status: "Shipped", active: true },
+        { owner: "Maya Chen", total: 1249.5, status: "Shipped", active: false }
+      ],
+      "display-name": "Maya Chen"
+    }
+  };
+  const state = AVM_MOCK.createMockState();
+  const result = AVM_MOCK.mockUniqueValues(original, { state });
+  const a = result.json.data.orders[0];
+  const b = result.json.data.orders[1];
+
+  assert.equal(typeof a.owner, "string");
+  assert.equal(typeof b.owner, "string");
+  assert.notEqual(a.owner, b.owner);
+  assert.notEqual(a.owner, result.json.data["display-name"]);
+  assert.equal(typeof a.total, "number");
+  assert.equal(typeof b.total, "number");
+  assert.notEqual(a.total, b.total);
+  assert.equal(result.map["data.orders[0].owner"], "Maya Chen");
+  assert.equal(result.map["data.orders[0].total"], 1249.5);
+  assert.equal(a.active, true);
+  assert.equal(b.active, false);
+  assert.equal(result.stats.ununiquifiable, 2);
+});
+
+test("mockUniqueValues produces globally unique exact matches across captures", () => {
+  const state = AVM_MOCK.createMockState();
+  const one = AVM_MOCK.mockUniqueValues({ record: { owner: "Maya Chen", amount: 432 } }, { state });
+  const two = AVM_MOCK.mockUniqueValues({ record: { owner: "Maya Chen", amount: 432 } }, { state });
+
+  const capA = capture("c1", one.json);
+  const capB = capture("c2", two.json);
+  const ownerMatches = search([capA, capB], one.json.record.owner);
+  const amountMatches = search([capA, capB], String(two.json.record.amount));
+  assert.equal(ownerMatches.length, 1);
+  assert.equal(ownerMatches[0].captureId, "c1");
+  assert.equal(amountMatches.length, 1);
+  assert.equal(amountMatches[0].captureId, "c2");
+});

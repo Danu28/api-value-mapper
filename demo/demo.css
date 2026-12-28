@@ -534,3 +534,12 @@ td.loading {
     flex-wrap: wrap;
   }
 }
+
+.icon-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.stress-card {
+  margin-top: 18px;
+}

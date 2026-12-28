@@ -127,6 +127,7 @@
       operationName: typeof raw.operationName === "string" && raw.operationName ? raw.operationName : null,
       requestBody: typeof raw.requestBody === "string" ? raw.requestBody : null,
       json,
+      mockMap: raw.mockMap && typeof raw.mockMap === "object" ? raw.mockMap : null,
       index: null
     };
     capture.index = AVM.buildIndex(json);
@@ -149,6 +150,21 @@
     if (!data || data.source !== SOURCE || data.kind !== "capture") return;
     ingestCapture(data.capture);
   });
+  function postMockState() {
+    try {
+      window.postMessage({ source: SOURCE, kind: "mock", enabled: mockEnabled }, "*");
+    } catch {
+      /* never break the page */
+    }
+  }
+
+  function formatOriginalValue(match, capture) {
+    const map = capture && capture.mockMap;
+    if (!map || !Object.prototype.hasOwnProperty.call(map, match.path)) return "";
+    const original = map[match.path];
+    return " · original " + (typeof original === "number" ? String(original) : '"' + truncate(String(original), 60) + '"');
+  }
+
 
   function getSearchIndex() {
     if (searchDirty || !searchIndex) {
@@ -162,6 +178,7 @@
   // State + UI references
   // ---------------------------------------------------------------------------
 
+  let mockEnabled = false;
   let inspectOn = false;
   let manualTextSelectOn = false;
   let selectionDragOn = false;
@@ -619,11 +636,16 @@ code, pre { font-family: var(--mono); }
     bannerMarks.title = "Toggle page-wide match outlines";
     bannerMarks.setAttribute("aria-pressed", "false");
     bannerMarks.addEventListener("click", toggleAutoMarks);
+    const bannerMock = h("button", "banner-marks banner-mock", "Unique mocks: Off");
+    bannerMock.type = "button";
+    bannerMock.title = "Tag duplicate API values with unique tokens so each UI value maps to one path (changes page data)";
+    bannerMock.setAttribute("aria-pressed", "false");
+    bannerMock.addEventListener("click", toggleMock);
     const bannerStop = h("button", "banner-stop");
     bannerStop.type = "button";
     bannerStop.append(document.createTextNode("Stop"), h("kbd", null, "Esc"));
     bannerStop.addEventListener("click", disableInspect);
-    banner.append(bannerDot, bannerGrip, bannerText, bannerTextSelect, bannerMarks, bannerStop);
+    banner.append(bannerDot, bannerGrip, bannerText, bannerTextSelect, bannerMarks, bannerMock, bannerStop);
 
     const drawer = h("aside", "drawer");
     drawer.hidden = true;
@@ -649,6 +671,7 @@ code, pre { font-family: var(--mono); }
       bannerText,
       bannerTextSelect,
       bannerMarks,
+      bannerMock,
       drawer
     };
     updateBanner();
@@ -664,6 +687,28 @@ code, pre { font-family: var(--mono); }
     if (manualTextSelectOn) clearPendingHover();
     updateBanner();
   }
+  function setMock(enabled) {
+    const next = !!enabled;
+    if (next === mockEnabled) return buildState();
+    mockEnabled = next;
+    postMockState();
+    searchIndex = null;
+    searchDirty = true;
+    elementMatchCache = new WeakMap();
+    if (inspectOn) {
+      clearPendingHover();
+      if (ui) ui.drawer.hidden = true;
+      if (autoMarksOn) scanPage();
+      else clearMarks();
+    }
+    updateBanner();
+    return buildState();
+  }
+
+  function toggleMock() {
+    setMock(!mockEnabled);
+  }
+
 
   function toggleAutoMarks() {
     if (!inspectOn || !ui) return;
@@ -848,6 +893,8 @@ code, pre { font-family: var(--mono); }
     ui.bannerTextSelect.setAttribute("aria-pressed", String(manualTextSelectOn));
     ui.bannerMarks.textContent = "Auto marks: " + (autoMarksOn ? "On" : "Off");
     ui.bannerMarks.setAttribute("aria-pressed", String(autoMarksOn));
+    ui.bannerMock.textContent = "Unique mocks: " + (mockEnabled ? "On" : "Off");
+    ui.bannerMock.setAttribute("aria-pressed", String(mockEnabled));
   }
 
   // ---------------------------------------------------------------------------
@@ -989,6 +1036,8 @@ code, pre { font-family: var(--mono); }
     ui.ttMatch.textContent = matchInfo
       ? matchInfo.label + " · " + matchInfo.explanation
       : String(match.matchType || "");
+    const hoverCapture = captures.find((c) => c.id === match.captureId);
+    ui.ttValue.textContent = "= " + formatValueDisplay(match) + formatOriginalValue(match, hoverCapture);
     ui.ttScore.textContent = "Heuristic score " + match.score + "/100 · not a probability";
     const recordText = formatRecordContext(match);
     ui.ttRecord.textContent = recordText;
@@ -1371,7 +1420,7 @@ code, pre { font-family: var(--mono); }
     const apiValue = h("div", "m-evidence-item");
     apiValue.append(
       h("span", "m-field-label", "API value"),
-      h("code", "m-evidence-text", "= " + formatValueDisplay(match))
+      h("code", "m-evidence-text", "= " + formatValueDisplay(match) + formatOriginalValue(match, capture))
     );
     evidence.append(pageText, apiValue);
     card.append(evidence);
@@ -1718,6 +1767,7 @@ code, pre { font-family: var(--mono); }
     inspectOn = true;
     autoMarksOn = false;
     ensureUi();
+    postMockState();
     attachListeners();
   }
 
@@ -1756,6 +1806,7 @@ code, pre { font-family: var(--mono); }
     searchIndex = null;
     searchDirty = true;
     elementMatchCache = new WeakMap();
+    postMockState();
     if (inspectOn) {
       if (ui) ui.drawer.hidden = true;
       clearPendingHover();
@@ -1769,7 +1820,7 @@ code, pre { font-family: var(--mono); }
     return {
       ok: true,
       inspectEnabled: inspectOn,
-      pageUrl: location.href,
+      mockEnabled,
       captures: captures.map((capture) => ({
         id: capture.id,
         method: capture.method,
@@ -1792,6 +1843,8 @@ code, pre { font-family: var(--mono); }
         if (message.enabled) enableInspect();
         else disableInspect();
         sendResponse(buildState());
+      } else if (message.type === "avm:mock") {
+        sendResponse(setMock(message.enabled));
       } else if (message.type === "avm:clear") {
         clearAllCaptures();
         sendResponse(buildState());

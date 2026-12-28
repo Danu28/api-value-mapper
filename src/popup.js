@@ -5,6 +5,7 @@
 
   const els = {
     toggle: $("inspect-toggle"),
+    mockToggle: $("mock-toggle"),
     status: $("status"),
     statCaptures: $("stat-captures"),
     statValues: $("stat-values"),
@@ -18,6 +19,7 @@
     tabId: null,
     connected: false,
     inspectEnabled: false,
+    mockEnabled: false,
     captures: [],
     error: null,
     busy: false
@@ -82,6 +84,8 @@
 
     els.toggle.disabled = !connected || state.busy;
     els.toggle.setAttribute("aria-checked", state.inspectEnabled ? "true" : "false");
+    els.mockToggle.disabled = !connected || state.busy;
+    els.mockToggle.setAttribute("aria-checked", state.mockEnabled ? "true" : "false");
 
     if (state.error === "unreachable") {
       els.status.hidden = false;
@@ -134,6 +138,7 @@
       state.connected = false;
       state.error = "no-tab";
       state.inspectEnabled = false;
+      state.mockEnabled = false;
       state.captures = [];
       render();
       return;
@@ -146,17 +151,20 @@
         state.connected = true;
         state.error = null;
         state.inspectEnabled = !!response.inspectEnabled;
+        state.mockEnabled = !!response.mockEnabled;
         state.captures = Array.isArray(response.captures) ? response.captures : [];
       } else {
         state.connected = false;
         state.error = "unreachable";
         state.inspectEnabled = false;
+        state.mockEnabled = false;
         state.captures = [];
       }
     } catch {
       state.connected = false;
       state.error = "unreachable";
       state.inspectEnabled = false;
+      state.mockEnabled = false;
       state.captures = [];
     }
 
@@ -165,6 +173,7 @@
       state.connected,
       state.error,
       state.inspectEnabled,
+      state.mockEnabled,
       state.busy,
       state.captures.map((c) => [c.id, c.status, c.valueCount])
     ]);
@@ -209,8 +218,25 @@
     state.busy = false;
     await refresh(true);
   }
+  async function toggleMock() {
+    if (!state.connected || state.busy || state.tabId == null) return;
+    state.busy = true;
+    render();
+    const next = !state.mockEnabled;
+    try {
+      const response = await chrome.tabs.sendMessage(state.tabId, { type: "avm:mock", enabled: next });
+      if (response && response.ok) state.mockEnabled = !!response.mockEnabled;
+    } catch {
+      state.error = "unreachable";
+      state.connected = false;
+    }
+    state.busy = false;
+    await refresh(true);
+  }
+
 
   els.toggle.addEventListener("click", toggleInspect);
+  els.mockToggle.addEventListener("click", toggleMock);
   els.clearBtn.addEventListener("click", clearCaptures);
 
   refresh(true).then(() => {

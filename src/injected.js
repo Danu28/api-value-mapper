@@ -13,6 +13,141 @@
   const MAX_BODY_BYTES = 600 * 1024;
   const MAX_BODY_CHARS = 600 * 1024;
   const MAX_REQUEST_BODY_CHARS = 20 * 1024;
+  let mockEnabled = false;
+  let mockState = null;
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window) return;
+    const data = event.data;
+    if (!data || data.source !== SOURCE || data.kind !== "mock") return;
+    mockEnabled = !!data.enabled;
+    mockState = mockEnabled && globalThis.AVM_MOCK ? globalThis.AVM_MOCK.createMockState() : null;
+  });
+
+
+  function applyMock(json) {
+    if (!mockEnabled || !globalThis.AVM_MOCK || !json || typeof json !== "object") return null;
+    try {
+      if (!mockState) mockState = globalThis.AVM_MOCK.createMockState();
+      return globalThis.AVM_MOCK.mockUniqueValues(json, { state: mockState });
+    } catch {
+      return null;
+    }
+  }
+
+  async function mockFetchResponse(meta, res) {
+    try {
+      const contentType = res.headers && res.headers.get ? res.headers.get("content-type") || "" : "";
+      const lengthHeader = res.headers && res.headers.get ? Number(res.headers.get("content-length")) : NaN;
+      if (res.status < 200 || res.status > 599 || !shouldAttemptCapture(contentType)) return res;
+      if (Number.isFinite(lengthHeader) && lengthHeader > MAX_BODY_BYTES * 2) return res;
+      if (!res.body || typeof res.clone !== "function") return res;
+      const result = await cappedReader(res.clone());
+      if (!result) return res;
+      const text = result.text.length > MAX_BODY_CHARS ? result.text.slice(0, MAX_BODY_CHARS) : result.text;
+      const parsed = parseJsonObject(text);
+      if (!parsed) return res;
+      const mocked = applyMock(parsed);
+      if (!mocked) return res;
+      const mockedText = JSON.stringify(mocked.json);
+      const headers = new Headers(res.headers);
+      headers.delete("content-length");
+      postCapture({
+        method: meta.method,
+        url: meta.url,
+        status: Number(res.status) || 0,
+        statusText: res.statusText || "",
+        contentType,
+        requestBody: meta.requestBody,
+        operationName: meta.operationName,
+        responseText: mockedText,
+        mockMap: mocked.map,
+        time: Date.now(),
+        durationMs: Math.round(performance.now() - meta.start)
+      });
+      return new Response(mockedText, { status: res.status, statusText: res.statusText, headers });
+    } catch {
+      return res;
+    }
+  }
+
+  function installMockXhrGetters(xhr, meta) {
+    const textDesc = Object.getOwnPropertyDescriptor(xhrProto, "responseText");
+    const respDesc = Object.getOwnPropertyDescriptor(xhrProto, "response");
+    let cached = null;
+    function ensureMocked() {
+      if (cached || xhr.readyState !== 4) return cached;
+      try {
+        const responseType = xhr.responseType;
+        if (responseType === "" || responseType === "text") {
+          const raw = textDesc && textDesc.get ? textDesc.get.call(xhr) : "";
+          const parsed = parseJsonObject(raw);
+          if (parsed) {
+            const mocked = applyMock(parsed);
+            if (mocked) {
+              const text = JSON.stringify(mocked.json);
+              cached = { text, response: text, map: mocked.map };
+            }
+          }
+        } else if (responseType === "json") {
+          const raw = respDesc && respDesc.get ? respDesc.get.call(xhr) : null;
+          if (raw && typeof raw === "object") {
+            const mocked = applyMock(raw);
+            if (mocked) cached = { text: JSON.stringify(mocked.json), response: mocked.json, map: mocked.map };
+          }
+        }
+      } catch {
+        /* leave the native response unchanged */
+      }
+      return cached;
+    }
+    if (textDesc && textDesc.get) {
+      Object.defineProperty(xhr, "responseText", {
+        configurable: true,
+        get() {
+          const mocked = ensureMocked();
+          return mocked ? mocked.text : textDesc.get.call(this);
+        }
+      });
+    }
+    if (respDesc && respDesc.get) {
+      Object.defineProperty(xhr, "response", {
+        configurable: true,
+        get() {
+          const mocked = ensureMocked();
+          return mocked ? mocked.response : respDesc.get.call(this);
+        }
+      });
+    }
+    xhr.addEventListener(
+      "loadend",
+      function apiValueMapperMockLoadEnd() {
+        try {
+          const result = ensureMocked();
+          if (!result || result.text.length > MAX_BODY_CHARS) return;
+          const contentType = xhr.getResponseHeader("content-type") || "";
+          if (!shouldAttemptCapture(contentType)) return;
+          postCapture({
+            method: meta.method,
+            url: meta.url,
+            status: xhr.status,
+            statusText: xhr.statusText,
+            contentType,
+            requestBody: meta.requestBody,
+            operationName: meta.operationName,
+            responseText: result.text,
+            mockMap: result.map,
+            time: Date.now(),
+            durationMs: Math.round(performance.now() - meta.start)
+          });
+        } catch {
+          /* ignore */
+        }
+      },
+      { once: true }
+    );
+  }
+
 
   function postCapture(capture) {
     try {
@@ -179,6 +314,7 @@
         meta = null;
       }
       const promise = originalFetch.apply(this, arguments);
+      if (mockEnabled && meta) return promise.then((res) => mockFetchResponse(meta, res));
       if (meta) {
         try {
           promise.then(
@@ -226,39 +362,43 @@
         }
         meta.start = performance.now();
         const xhr = this;
-        xhr.addEventListener(
-          "loadend",
-          function apiValueMapperOnLoadEnd() {
-            try {
-              const responseType = xhr.responseType;
-              let text = null;
-              if (responseType === "" || responseType === "text") {
-                text = xhr.responseText;
-              } else if (responseType === "json") {
-                text = xhr.response == null ? null : JSON.stringify(xhr.response);
+        if (mockEnabled) {
+          installMockXhrGetters(xhr, meta);
+        } else {
+          xhr.addEventListener(
+            "loadend",
+            function apiValueMapperOnLoadEnd() {
+              try {
+                const responseType = xhr.responseType;
+                let text = null;
+                if (responseType === "" || responseType === "text") {
+                  text = xhr.responseText;
+                } else if (responseType === "json") {
+                  text = xhr.response == null ? null : JSON.stringify(xhr.response);
+                }
+                if (typeof text !== "string" || text.length === 0 || text.length > MAX_BODY_CHARS) return;
+                const contentType = xhr.getResponseHeader("content-type") || "";
+                if (!shouldAttemptCapture(contentType)) return;
+                if (!parseJsonObject(text)) return;
+                postCapture({
+                  method: meta.method,
+                  url: meta.url,
+                  status: xhr.status,
+                  statusText: xhr.statusText,
+                  contentType,
+                  requestBody: meta.requestBody,
+                  operationName: meta.operationName,
+                  responseText: text,
+                  time: Date.now(),
+                  durationMs: Math.round(performance.now() - meta.start)
+                });
+              } catch {
+                /* ignore */
               }
-              if (typeof text !== "string" || text.length === 0 || text.length > MAX_BODY_CHARS) return;
-              const contentType = xhr.getResponseHeader("content-type") || "";
-              if (!shouldAttemptCapture(contentType)) return;
-              if (!parseJsonObject(text)) return;
-              postCapture({
-                method: meta.method,
-                url: meta.url,
-                status: xhr.status,
-                statusText: xhr.statusText,
-                contentType,
-                requestBody: meta.requestBody,
-                operationName: meta.operationName,
-                responseText: text,
-                time: Date.now(),
-                durationMs: Math.round(performance.now() - meta.start)
-              });
-            } catch {
-              /* ignore */
-            }
-          },
-          { once: true }
-        );
+            },
+            { once: true }
+          );
+        }
       }
     } catch {
       /* ignore */

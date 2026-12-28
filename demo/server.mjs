@@ -102,6 +102,11 @@ const ANNOUNCEMENT = {
   code: "SHIPFREE",
   expires: "2026-12-31"
 };
+const STRESS_OWNERS = ["Maya Chen", "Liam Okafor", "Priya Nair", "Diego Alvarez", "Sofia Rossi", "Noah Williams"];
+const STRESS_STATUSES = ["Shipped", "Pending", "Cancelled"];
+const STRESS_AMOUNTS = [1249.5, 89.99, 432, 156.75, 2380];
+const STRESS_BATCHES = 12;
+const STRESS_SLOTS = 10;
 
 let requestSeq = 0;
 
@@ -170,6 +175,30 @@ function handleApi(req, res, url) {
 
   if (url.pathname === "/api/announcements" && req.method === "GET") {
     sendJson(res, 200, { announcement: ANNOUNCEMENT, meta: { requestId, generatedAt } }, 90);
+    return true;
+  }
+
+  if (url.pathname === "/api/stress" && req.method === "GET") {
+    const batch = Math.max(0, Math.min(STRESS_BATCHES - 1, Number(url.searchParams.get("b")) || 0));
+    const slot = Math.max(0, Math.min(STRESS_SLOTS - 1, Number(url.searchParams.get("s")) || 0));
+    const index = batch * STRESS_SLOTS + slot;
+    sendJson(
+      res,
+      200,
+      {
+        batch,
+        slot,
+        record: {
+          ticket: "TKT-" + (index + 1),
+          owner: STRESS_OWNERS[index % STRESS_OWNERS.length],
+          status: STRESS_STATUSES[index % STRESS_STATUSES.length],
+          amount: STRESS_AMOUNTS[index % STRESS_AMOUNTS.length],
+          sku: "SKU-" + (index % 8)
+        },
+        meta: { requestId, generatedAt }
+      },
+      0
+    );
     return true;
   }
 

@@ -26,14 +26,14 @@
   "content_scripts": [
     {
       "matches": ["http://*/*", "https://*/*"],
-      "js": ["src/injected.js"],
+      "js": ["src/mock.js", "src/injected.js"],
       "run_at": "document_start",
       "world": "MAIN",
       "all_frames": false
     },
     {
       "matches": ["http://*/*", "https://*/*"],
-      "js": ["src/matcher.js", "src/content.js"],
+      "js": ["src/matcher.js", "src/mock.js", "src/content.js"],
       "run_at": "document_start",
       "all_frames": false
     }
