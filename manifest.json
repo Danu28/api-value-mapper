@@ -33,7 +33,7 @@
     },
     {
       "matches": ["http://*/*", "https://*/*"],
-      "js": ["src/matcher.js", "src/mock.js", "src/content.js"],
+      "js": ["src/matcher.js", "src/content.js"],
       "run_at": "document_start",
       "all_frames": false
     }

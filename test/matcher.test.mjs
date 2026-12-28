@@ -342,46 +342,54 @@ test("record context disambiguates same-value candidates from different records"
 
 const AVM_MOCK = require("../src/mock.js");
 
-test("mockUniqueValues preserves types and maps originals by path", () => {
-  const original = {
+test("createRule + applyRules tag only targeted leaves and protect identifier keys", () => {
+  const url = "http://127.0.0.1/api/orders";
+  const json = {
     data: {
       orders: [
-        { owner: "Maya Chen", total: 1249.5, status: "Shipped", active: true },
-        { owner: "Maya Chen", total: 1249.5, status: "Shipped", active: false }
-      ],
-      "display-name": "Maya Chen"
+        { id: "TKT-1", owner: "Maya Chen", total: 1249.5, active: true },
+        { id: "TKT-2", owner: "Maya Chen", total: 1249.5, active: false }
+      ]
     }
   };
   const state = AVM_MOCK.createMockState();
-  const result = AVM_MOCK.mockUniqueValues(original, { state });
-  const a = result.json.data.orders[0];
-  const b = result.json.data.orders[1];
+  const owner = AVM_MOCK.createRule({ url, path: "data.orders[0].owner", value: "Maya Chen" }, state);
+  const total = AVM_MOCK.createRule({ url, path: "data.orders[0].total", value: 1249.5, existingNumbers: json }, state);
+  const blocked = AVM_MOCK.createRule({ url, path: "data.orders[0].id", value: "TKT-1" }, state);
+  assert.equal(owner.ok, true);
+  assert.equal(total.ok, true);
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.reason, /Identifier-like/);
+  assert.equal(AVM_MOCK.isIdentifierPath("meta.requestId"), true);
+  assert.equal(AVM_MOCK.isIdentifierPath("data.user.name"), false);
 
-  assert.equal(typeof a.owner, "string");
-  assert.equal(typeof b.owner, "string");
-  assert.notEqual(a.owner, b.owner);
-  assert.notEqual(a.owner, result.json.data["display-name"]);
-  assert.equal(typeof a.total, "number");
-  assert.equal(typeof b.total, "number");
-  assert.notEqual(a.total, b.total);
+  const result = AVM_MOCK.applyRules(json, { url, rules: [owner.rule, total.rule] });
+  assert.equal(result.stats.changed, 2);
+  assert.equal(typeof result.json.data.orders[0].owner, "string");
+  assert.match(result.json.data.orders[0].owner, /^U\d{3}-Maya Chen$/);
+  assert.equal(typeof result.json.data.orders[0].total, "number");
+  assert.notEqual(result.json.data.orders[0].total, 1249.5);
   assert.equal(result.map["data.orders[0].owner"], "Maya Chen");
   assert.equal(result.map["data.orders[0].total"], 1249.5);
-  assert.equal(a.active, true);
-  assert.equal(b.active, false);
-  assert.equal(result.stats.ununiquifiable, 2);
+  assert.equal(result.json.data.orders[1].owner, "Maya Chen");
+  assert.equal(result.json.data.orders[1].total, 1249.5);
+  assert.equal(result.json.data.orders[0].active, true);
+  assert.equal(result.json.data.orders[0].id, "TKT-1");
+  assert.equal(AVM_MOCK.applyRules(json, { url: "http://127.0.0.1/api/other", rules: [owner.rule] }), null);
 });
 
-test("mockUniqueValues produces globally unique exact matches across captures", () => {
+test("targeted rules produce a 1-of-1 exact match with other duplicates intact", () => {
+  const url = "http://127.0.0.1/api/orders";
   const state = AVM_MOCK.createMockState();
-  const one = AVM_MOCK.mockUniqueValues({ record: { owner: "Maya Chen", amount: 432 } }, { state });
-  const two = AVM_MOCK.mockUniqueValues({ record: { owner: "Maya Chen", amount: 432 } }, { state });
+  const rule = AVM_MOCK.createRule({ url, path: "record.owner", value: "Maya Chen" }, state).rule;
+  const one = AVM_MOCK.applyRules({ record: { owner: "Maya Chen", amount: 432 } }, { url, rules: [rule] });
+  const two = { record: { owner: "Maya Chen", amount: 432 } };
 
   const capA = capture("c1", one.json);
-  const capB = capture("c2", two.json);
+  const capB = capture("c2", two);
   const ownerMatches = search([capA, capB], one.json.record.owner);
-  const amountMatches = search([capA, capB], String(two.json.record.amount));
   assert.equal(ownerMatches.length, 1);
   assert.equal(ownerMatches[0].captureId, "c1");
-  assert.equal(amountMatches.length, 1);
-  assert.equal(amountMatches[0].captureId, "c2");
+  assert.equal(ownerMatches[0].path, "record.owner");
+  assert.deepEqual(search([capA, capB], "432").length, 2);
 });

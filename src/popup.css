@@ -114,6 +114,15 @@ main {
   background: color-mix(in srgb, var(--accent) 9%, var(--surface));
 }
 
+.scoped-card {
+  cursor: default;
+  align-items: center;
+}
+
+.scoped-card .link-btn {
+  margin-left: auto;
+}
+
 .toggle-track {
   position: relative;
   width: 34px;

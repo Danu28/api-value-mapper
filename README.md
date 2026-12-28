@@ -18,7 +18,10 @@ Select mode checks the word or number under the pointer and draws a tight previe
 - When several responses or paths match, candidates are ranked strongest-first with score signals, same-record context, and evidence side by side. Ambiguous same-value matches are called out. Sensitive and tracking query parameters are ignored for scoring; cross-origin responses are not automatically treated as unrelated.
 - **Select mode** is the default: hover to preview a match and click to open details. Use **Select text** for drag-selected phrases and **Auto marks** for page-wide highlights. The full-page scan runs only while Auto marks is on; page click actions remain blocked. `Esc` or **Stop** exits inspect mode.
 - Popup lists captured responses with status/time/value counts, toggles inspect mode, and clears captures. Toolbar badge shows the number of captured responses in the tab.
-- Optional **Unique value mocks** (off by default): when enabled from the popup or inspect banner, JSON responses are tagged with globally unique, type-preserving tokens (`U001-Maya Chen`, `1249.53`) before the page consumes them, so each inspected UI value maps to **1 candidate**. The tooltip and drawer show the original value beside the mocked value. This changes the data rendered by the page — use it only in test environments where you control the app.
+- **Scoped 1-of-1 disambiguation** (off by default, never modifies the whole app):
+  - **Pin this source** on any candidate forces that UI value to resolve only to the chosen response/path (`Pinned source · 1 of 1`), immediately, with no response or DOM changes. **Unpin** restores all heuristic candidates.
+  - **Mock this value** creates a surgical rule for one response URL + JSON path + original value; only matching leaves in future responses get a unique, type-preserving token (`U001-Maya Chen`, `1249.53`), so the tagged UI value resolves 1 of 1 with `original "..."` provenance. Reload the page or refresh data to apply to already-rendered values. Identifier-like keys (`id`, `requestId`, `token`, `sku`, `url`, …) are protected by default to avoid breaking follow-up requests.
+  - Pins and rules persist per tab in `sessionStorage` across reloads and can be cleared from the popup or the inspect banner.
 - Demo **Stress test** button fires 120 overlapping `/api/stress` calls with shared owners, statuses and amounts to reproduce duplicate-value ambiguity.
 - Everything stays local to the page; no data leaves the browser.
 
@@ -62,8 +65,8 @@ The demo exercises five data sources: `fetch` JSON, filtered `fetch` via query s
 
 ## How matching works
 
-1. `src/injected.js` runs in the page's main world at `document_start` and wraps `fetch` / `XMLHttpRequest` (responses are cloned/observed; page behavior is unchanged unless unique-value mocks are explicitly enabled). JSON bodies up to 600 KB are posted to the isolated content script via `window.postMessage`.
-   When **Unique value mocks** is on, `src/mock.js` transforms a copy of each JSON response in the MAIN world before the page reads it, using a shared sequence so tokens stay unique across responses; original values are sent alongside the capture as `mockMap` for provenance.
+1. `src/injected.js` runs in the page's main world at `document_start` and wraps `fetch` / `XMLHttpRequest` (responses are cloned/observed; page behavior is unchanged unless a scoped mock rule matches that response URL and leaf). JSON bodies up to 600 KB are posted to the isolated content script via `window.postMessage`.
+   With a scoped mock rule, `src/mock.js` transforms only the matching leaf in the MAIN world before the page reads it, using a rule-specific token; original values are sent alongside the capture as `mockMap` for provenance. Rule creation stays in the MAIN world (via `postMessage`); `src/content.js` persists the rule list and shows pin/mock controls.
 2. `src/content.js` stores up to 150 captures per document and indexes every leaf with `src/matcher.js` (`data.orders[2].customer.name` style paths).
 3. Select mode extracts the word or currency/number token under the pointer; **Select text** searches a manually dragged phrase. **Auto marks** optionally scans visible text and input values (up to 12,000 text nodes, 900 candidates, and 250 marks), tracks text/visibility changes, and rescans fields on input/change while enabled. All modes use the same local matcher and 1–100 heuristic score. Match ordering uses match type first (exact → case-insensitive → fragment → formatted number), then page-origin, UI-label/JSON-path, route, non-sensitive query context, and same-record fields that appear in nearby UI context. The score is a ranking aid, not a probability.
 4. `src/background.js` only maintains the toolbar badge; the popup talks to the active tab's content script directly.
@@ -73,24 +76,23 @@ The demo exercises five data sources: `fetch` JSON, filtered `fetch` via query s
 - JSON only. HTML, plain text, XML, binary, NDJSON and SSE responses are ignored, as are JSON bodies larger than 600 KB.
 - Top frame only (`all_frames: false`): responses and values inside iframes are not captured or mapped, and clicks inside an iframe reach the page normally while inspecting. Request bodies are only read when passed as strings, so `fetch(new Request(..., { body }))` won't expose a GraphQL operation name.
 - Values must appear literally (or as a formatted number) in the JSON. Derived strings (`3 days ago`, converted currencies, masked card numbers) won't match and therefore get no hover preview.
-- Identical values in multiple responses/paths produce multiple candidates unless **Unique value mocks** is enabled. Without mocks, the drawer orders candidates by heuristic score and shows same-record sibling fields; longer API values and newer captures break ties. Ambiguous same-value matches are labeled in the drawer.
+- Identical values in multiple responses/paths produce multiple candidates. The drawer orders them by heuristic score and shows same-record sibling fields; **Pin this source** gives an immediate 1-of-1 match with no data changes, or **Mock this value** tags one leaf in future responses (requires reload). Ambiguous same-value matches are labeled in the drawer.
 - Captures live in the page's content script, so a full reload resets them. Tabs opened before installing/reloading the extension need a reload before the popup can attach.
 - Select mode blocks page mouse actions and `Esc` so clicks cannot activate the page underneath. It evaluates only the hovered element, so large pages do not need a full-page scan. Disable Select mode to interact normally.
 - The fetch/XHR wrappers pass requests through unchanged and never bypass a page's Content Security Policy. If a page's own request violates its `connect-src`, the browser's blocked-request error can show `apiValueMapperFetch` in the stack because the pass-through wrapper is on the call path; the same request fails with the extension disabled.
-- **Unique value mocks** changes the live response data the page consumes (strings get `U001-` style prefixes; numbers are perturbed while staying numbers). Booleans, `null` and capped/large leaves cannot be made unique. Enable it only in test environments where altered values and derived totals/calculations are acceptable; toggling it only affects responses fetched afterwards (refresh the page or data to re-tag existing values).
+- Scoped mock rules change the live response data for the selected leaf only (strings get `U001-` style prefixes; numbers are perturbed while staying numbers). Booleans, `null` and capped/large leaves cannot be tagged, and identifier-like keys are refused by default. Enable only in test environments where altered values and derived totals/calculations are acceptable; rules affect responses fetched after creation (reload or refresh to re-tag existing values).
 
 ## Tests
 
 No npm dependencies; Node 22+ (uses global `fetch` and `WebSocket`).
 
 ```bash
-npm test           # matcher + mock unit tests (paths, matching tiers, disambiguation, mocking)
+npm test           # matcher + scoped-rule unit tests (paths, matching tiers, disambiguation, mocking)
 npm run test:e2e   # demo server + real browser with the extension loaded, driven over CDP
-node test/stress.mjs          # 120-call duplicate-value baseline (0/6 1-of-1 on sampled cells)
-AVM_MOCK=1 node test/stress.mjs  # same run with unique mocks enabled (6/6 1-of-1)
+node test/stress.mjs  # 120 calls: baseline 0/6 1-of-1, pin 1/1, one rule 1/1 with 1 tagged leaf
 ```
 
-test:e2e verifies fetch/XHR/GraphQL capture, partial word and slash-delimited price hover, tight token rectangles, auto-mark on/off, text/visibility rescans, input/textarea/select values, drag-selected text, moving and resizing the details drawer, moving the Select toolbar, click-through to ranked candidates, unmatched-hover behavior, click blocking, popup guidance, `Esc` exit, post-inspect page interaction + new capture, badge count, popup capture controls, rejected-fetch forwarding, and opt-in unique-value mocks with 1-of-1 match + original provenance. Screenshots are written to `test/artifacts/`.
+test:e2e verifies fetch/XHR/GraphQL capture, partial word and slash-delimited price hover, tight token rectangles, auto-mark on/off, text/visibility rescans, input/textarea/select values, drag-selected text, moving and resizing the details drawer, moving the Select toolbar, click-through to ranked candidates, unmatched-hover behavior, click blocking, popup guidance, `Esc` exit, post-inspect page interaction + new capture, badge count, popup capture controls, rejected-fetch forwarding, candidate pinning (1 of 1, no data changes), and one surgical mock rule with original provenance + identifier guard. Screenshots are written to `test/artifacts/`.
 
 Branded Chrome 137+ ignores the `--load-extension` command-line flag used by the E2E harness. The script prefers Edge/Chromium, or point it at Chrome for Testing / Chromium:
 

@@ -1,9 +1,13 @@
 /*
- * Stress diagnostic for API Value Mapper: fires 120 overlapping API calls on the demo app,
- * then measures whether inspected UI values map to 1 candidate or many.
+ * Repeatable stress diagnostic for API Value Mapper.
+ * Fires 120 overlapping API calls with duplicate values, then measures:
+ *   1) baseline ambiguity (0/6 1-of-1 on sampled cells)
+ *   2) candidate pinning (1/1 immediate, no data changes)
+ *   3) a single surgical mock rule across a page reload (1/1 with original provenance,
+ *      only 1 leaf tagged across all 120 responses)
  *
  * Usage: node test/stress.mjs
- * Env:   AVM_MOCK=1 (enable unique-value mocking once available), AVM_KEEP=1
+ * Env:   CHROME_PATH=<browser>, AVM_KEEP=1
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -133,17 +137,27 @@ async function readDrawer(cdp) {
     const cards = Array.from(sr.querySelectorAll(".m-card"));
     return {
       hidden: sr.querySelector(".drawer").hidden,
+      title: sr.querySelector(".d-section-title") ? sr.querySelector(".d-section-title").textContent : "",
       candidates: cards.length,
-      candidateLabel: sr.querySelector(".m-candidate") ? sr.querySelector(".m-candidate").textContent : "",
       firstPath: cards[0] ? cards[0].querySelector(".m-path").textContent : "",
-      firstUrl: cards[0] ? cards[0].querySelector(".m-url").textContent : "",
       firstReason: cards[0] ? cards[0].querySelector(".m-reason").textContent : "",
       firstPageText: cards[0] ? cards[0].querySelectorAll(".m-evidence-text")[0].textContent : "",
-      firstValue: cards[0] ? cards[0].querySelectorAll(".m-evidence-text")[1].textContent : "",
-      score: cards[0] ? Number(cards[0].querySelector(".m-score-value").textContent.replace("/100", "")) : 0,
-      hint: sr.querySelector(".d-rank-hint") ? sr.querySelector(".d-rank-hint").textContent : ""
+      firstValue: cards[0] ? cards[0].querySelectorAll(".m-evidence-text")[1].textContent : ""
     };
   })()`);
+}
+
+async function closeDrawer(cdp) {
+  const closeBtn = await cdp.evaluate(`(() => {
+    const sr = document.querySelector("#avm-host").shadowRoot;
+    if (sr.querySelector(".drawer").hidden) return null;
+    const r = sr.querySelector(".d-close").getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  if (closeBtn) {
+    await clickAt(cdp, closeBtn.x, closeBtn.y);
+    await waitFor("drawer closed", async () => (await readDrawer(cdp)).hidden, 3000);
+  }
 }
 
 const demoPort = 4800 + Math.floor(Math.random() * 300);
@@ -180,7 +194,7 @@ try {
     stdio: ["ignore", "pipe", "pipe"]
   });
   children.push(server);
-  await waitFor("demo server", async () => (await fetch("http://127.0.0.1:" + demoPort + "/api/profile")).ok, 8000);
+  await waitFor("demo server", async () => (await fetch(demoUrl + "api/profile")).ok, 8000);
 
   console.log("• Launching Chrome: " + chromePath);
   const chrome = spawn(
@@ -217,7 +231,6 @@ try {
     const list = await listTargets(cdpPort);
     return list.find((target) => target.type === "service_worker" && String(target.url).endsWith("/src/background.js"));
   }, 15000);
-  const extensionId = new URL(extTarget.url).host;
   sw = await new CDP(extTarget.webSocketDebuggerUrl, "service-worker").connect();
   await sw.send("Runtime.enable");
   const demoTabId = await waitFor("demo tab id", async () => {
@@ -232,26 +245,45 @@ try {
     return state && state.ok && state.captures.length >= 5;
   }, 8000);
 
-  if (process.env.AVM_MOCK === "1") {
-    console.log("• Enabling unique-value mock mode");
-    const mockResult = await sendToTab({ type: "avm:mock", enabled: true });
-    assert.equal(mockResult.mockEnabled, true, "mock mode should be enabled");
+
+  async function fireStress() {
+    const button = await page.evaluate(`(() => {
+      const r = document.querySelector("#stress-btn").getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    await clickAt(page, button.x, button.y);
+    await waitFor("120 stress captures", async () => {
+      const state = await sendToTab({ type: "avm:state" });
+      return state && state.captures.length >= 125;
+    }, 12000);
+    await waitFor("stress rows rendered", async () => (await page.evaluate(`document.querySelectorAll("#stress-body tr").length`)) === 24, 8000);
   }
 
+  async function clickCell(row, column, selectText) {
+    const point = await cellPoint(page, row, column);
+    const pressed = await page.evaluate(`document.querySelector("#avm-host").shadowRoot.querySelector(".banner-text-select").getAttribute("aria-pressed")`);
+    if ((selectText && pressed !== "true") || (!selectText && pressed === "true")) {
+      const selectBtn = await page.evaluate(`(() => {
+        const r = document.querySelector("#avm-host").shadowRoot.querySelector(".banner-text-select").getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()`);
+      await clickAt(page, selectBtn.x, selectBtn.y);
+    }
+    if (selectText) {
+      await dragAcross(page, point.start, point.end);
+      await sleep(180);
+    }
+    else await clickAt(page, point.x, point.y);
+    const expected = String(point.text).replace(/^\$/, "").split(/[\s-]/).filter(Boolean)[0];
+    return waitFor("drawer for " + point.text, async () => {
+      const info = await readDrawer(page);
+      return !info.hidden && info.candidates > 0 && info.firstPageText.includes(expected) ? info : null;
+    }, 5000);
+  }
 
-  const stressButton = await page.evaluate(`(() => {
-    const r = document.querySelector("#stress-btn").getBoundingClientRect();
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-  })()`);
-  await clickAt(page, stressButton.x, stressButton.y);
-  await waitFor("120 stress captures", async () => {
-    const state = await sendToTab({ type: "avm:state" });
-    return state && state.captures.length >= 125;
-  }, 12000);
-  await waitFor("stress rows rendered", async () => (await page.evaluate(`document.querySelectorAll("#stress-body tr").length`)) === 24, 8000);
+  console.log("• Firing 120 overlapping API calls");
+  await fireStress();
   console.log("  captured:", (await sendToTab({ type: "avm:state" })).captures.length);
-
-
   await sendToTab({ type: "avm:inspect", enabled: true });
 
   const samples = [
@@ -263,53 +295,86 @@ try {
     { label: "shared owner #2", row: 3, column: 1, selectText: true }
   ];
 
-  console.log("\nSampling inspected UI values (candidate count → 1 of N):");
+  console.log("\n1) Baseline (no pin, no rule):");
   let oneOfOne = 0;
   for (const sample of samples) {
-    const closeBtn = await page.evaluate(`(() => {
-      const sr = document.querySelector("#avm-host").shadowRoot;
-      if (sr.querySelector(".drawer").hidden) return null;
-      const r = sr.querySelector(".d-close").getBoundingClientRect();
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-    })()`);
-    if (closeBtn) {
-      await clickAt(page, closeBtn.x, closeBtn.y);
-      await waitFor("drawer closed", async () => (await readDrawer(page)).hidden, 3000);
-    }
-    const point = await cellPoint(page, sample.row, sample.column);
-    if (sample.selectText) {
-      const selectBtn = await page.evaluate(`(() => {
-        const r = document.querySelector("#avm-host").shadowRoot.querySelector(".banner-text-select").getBoundingClientRect();
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-      })()`);
-      await clickAt(page, selectBtn.x, selectBtn.y);
-      await dragAcross(page, point.start, point.end);
-    } else {
-      await clickAt(page, point.x, point.y);
-    }
-    const expected = String(point.text).replace(/^\$/, "").split(/[\s-]/).filter(Boolean)[0];
-    const drawer = await waitFor("drawer for " + sample.label, async () => {
-      const info = await readDrawer(page);
-      if (info.hidden || !info.candidates) return null;
-      if (!info.firstPageText.includes(expected)) return null;
-      return info;
-    }, 5000);
+    await closeDrawer(page);
+    const drawer = await clickCell(sample.row, sample.column, sample.selectText);
     if (drawer.candidates === 1) oneOfOne++;
     console.log(
-      "  " +
-        sample.label.padEnd(18) +
-        " " +
-        String(point.text).padEnd(12) +
-        " → " +
-        String(drawer.candidates).padStart(3) +
-        " candidate(s)" +
-        (drawer.firstPath ? " · " + drawer.firstPath : "") +
-        (drawer.firstValue ? " · " + drawer.firstValue : "") +
-        (drawer.firstReason ? " · " + drawer.firstReason : "")
+      "  " + sample.label.padEnd(18) + " → " + String(drawer.candidates).padStart(3) +
+        " candidate(s)" + (drawer.firstPath ? " · " + drawer.firstPath : "") +
+        (drawer.firstValue ? " · " + drawer.firstValue : "")
     );
   }
-  console.log("\n1-of-1 samples: " + oneOfOne + "/" + samples.length);
-  console.log("extensionId:", extensionId);
+  console.log("  baseline 1-of-1:", oneOfOne + "/" + samples.length);
+  assert.equal(oneOfOne, 0, "baseline should have ambiguous duplicates");
+
+  console.log("\n2) Pinning one ambiguous source (no data changes):");
+  await closeDrawer(page);
+  await clickCell(0, 1, true);
+  const pinBtn = await page.evaluate(`(() => {
+    const btn = Array.from(document.querySelector("#avm-host").shadowRoot.querySelectorAll(".m-card .copy-btn")).find((b) => b.textContent === "Pin this source");
+    if (!btn) return null;
+    const r = btn.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  assert.ok(pinBtn, "Pin this source action should be visible");
+  await clickAt(page, pinBtn.x, pinBtn.y);
+  const pinned = await waitFor("pinned drawer", async () => {
+    const info = await readDrawer(page);
+    return /Pinned source · 1 of 1/.test(info.title) ? info : null;
+  }, 4000);
+  assert.equal(pinned.candidates, 1);
+  await closeDrawer(page);
+  const pinnedAgain = await clickCell(0, 1, false);
+  assert.equal(pinnedAgain.candidates, 1);
+  assert.match(pinnedAgain.title, /Pinned source · 1 of 1/);
+  console.log("  pinned cell:", pinnedAgain.firstPath, "·", pinnedAgain.firstValue, "· 1 of 1");
+  assert.equal(await page.evaluate(`document.querySelectorAll("#stress-body tr")[0].children[1].textContent`), "Maya Chen");
+
+  console.log("\n3) One surgical mock rule across a reload:");
+  const rule = await sendToTab({
+    type: "avm:mockRule",
+    url: demoUrl + "api/stress?b=0&s=0",
+    path: "record.owner",
+    value: "Maya Chen"
+  });
+  assert.equal(rule.ok, true, "rule creation should succeed");
+  const guard = await sendToTab({
+    type: "avm:mockRule",
+    url: demoUrl + "api/stress?b=0&s=0",
+    path: "meta.requestId",
+    value: "req-1"
+  });
+  assert.equal(guard.ok, false, "identifier-like paths must be protected");
+  console.log("  rule:", rule.rule.path, "→", rule.rule.token, "| guard:", guard.reason);
+
+  await sendToTab({ type: "avm:inspect", enabled: false });
+  await page.send("Page.reload");
+  await waitFor("demo orders after reload", async () => (await page.evaluate(`document.querySelectorAll("#orders-body tr[data-order-id]").length`)) === 6, 12000);
+  await waitFor("captures after reload", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state && state.mockRules.length === 1 && state.captures.length >= 5;
+  }, 8000);
+  await fireStress();
+  const taggedCount = await page.evaluate(`(() => {
+    const text = document.getElementById("stress-body").textContent;
+    return (text.match(/U\\d{3}-/g) || []).length;
+  })()`);
+  assert.equal(taggedCount, 1, "only the single targeted leaf should be tagged");
+  await sendToTab({ type: "avm:inspect", enabled: true });
+  await closeDrawer(page);
+  const mocked = await clickCell(0, 1, true);
+  assert.equal(mocked.candidates, 1);
+  assert.match(mocked.firstValue, /^= "U\d{3}-Maya Chen" · original "Maya Chen"$/);
+  console.log("  tagged leaves across 120 responses:", taggedCount);
+  console.log("  inspected cell:", await page.evaluate(`document.querySelectorAll("#stress-body tr")[0].children[1].textContent`));
+  console.log("  drawer:", mocked.candidates, "candidate ·", mocked.firstPath, "·", mocked.firstValue);
+  console.log("\nSTRESS PASSED (baseline 0/6 · pin 1/1 · scoped rule 1/1)");
+} catch (error) {
+  console.error("\nSTRESS FAILED:", error && error.stack ? error.stack : error);
+  process.exitCode = 1;
 } finally {
   cleanup();
 }

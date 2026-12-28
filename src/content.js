@@ -14,6 +14,7 @@
   const AVM = globalThis.AVM;
   if (!AVM) return;
 
+
   const SOURCE = "api-value-mapper";
   const MAX_CAPTURES = 150;
   const MAX_MARKS = 250;
@@ -150,12 +151,105 @@
     if (!data || data.source !== SOURCE || data.kind !== "capture") return;
     ingestCapture(data.capture);
   });
-  function postMockState() {
+
+  let mockRules = [];
+  let pins = new Map();
+  let lastDrawerInfo = null;
+  let ruleRequestSeq = 0;
+
+  const SESSION_RULES = "avm:mockRules";
+  const SESSION_PINS = "avm:pins";
+
+  function loadSession() {
     try {
-      window.postMessage({ source: SOURCE, kind: "mock", enabled: mockEnabled }, "*");
+      const savedRules = JSON.parse(sessionStorage.getItem(SESSION_RULES) || "[]");
+      if (Array.isArray(savedRules)) {
+        mockRules = savedRules.filter((r) => r && typeof r.url === "string" && typeof r.path === "string");
+      }
+      const savedPins = JSON.parse(sessionStorage.getItem(SESSION_PINS) || "[]");
+      if (Array.isArray(savedPins)) {
+        pins = new Map(savedPins.filter((p) => p && typeof p.key === "string").map((p) => [p.key, p]));
+      }
+    } catch {
+      /* ignore corrupt session data */
+    }
+
+  }
+
+  function saveSession() {
+    try {
+      sessionStorage.setItem(SESSION_RULES, JSON.stringify(mockRules));
+      sessionStorage.setItem(SESSION_PINS, JSON.stringify(Array.from(pins.values())));
+    } catch {
+      /* storage unavailable */
+    }
+  }
+
+  function postMockRules() {
+    try {
+      window.postMessage({ source: SOURCE, kind: "mockRules", rules: mockRules }, "*");
     } catch {
       /* never break the page */
     }
+  }
+
+  function invalidateMatches() {
+    searchIndex = null;
+    searchDirty = true;
+    elementMatchCache = new WeakMap();
+    clearPendingHover();
+    if (inspectOn) {
+      if (autoMarksOn) scanPage();
+      else clearMarks();
+    }
+  }
+
+  function addMockRule(spec) {
+    return new Promise((resolve) => {
+      const requestId = ++ruleRequestSeq;
+      const onMessage = (event) => {
+        if (event.source !== window) return;
+        const data = event.data;
+        if (!data || data.source !== SOURCE || data.kind !== "mockRuleResult" || data.requestId !== requestId) return;
+        window.removeEventListener("message", onMessage);
+        if (data.ok && Array.isArray(data.rules)) {
+          mockRules = data.rules;
+          saveSession();
+        }
+        resolve({ ok: !!data.ok, reason: data.reason || null, rule: data.rule || null, rules: mockRules });
+      };
+      window.addEventListener("message", onMessage);
+      try {
+        window.postMessage({ source: SOURCE, kind: "createMockRule", spec, requestId }, "*");
+      } catch {
+        window.removeEventListener("message", onMessage);
+        resolve({ ok: false, reason: "Could not reach the page interceptor." });
+      }
+    });
+  }
+
+
+  function clearScoped() {
+    mockRules = [];
+
+    pins = new Map();
+    saveSession();
+    postMockRules();
+    invalidateMatches();
+    if (ui) ui.drawer.hidden = true;
+    updateBanner();
+    return buildState();
+  }
+
+  function hashKey(text, context) {
+    const primary = AVM.normalizeText(text).toLowerCase().split(/[\s-]+/)[0] || "";
+    const input = primary + "\u0000" + String(context || "").slice(0, 320);
+    let hash = 2166136261;
+    for (let i = 0; i < input.length; i++) {
+      hash ^= input.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(16);
   }
 
   function formatOriginalValue(match, capture) {
@@ -178,7 +272,6 @@
   // State + UI references
   // ---------------------------------------------------------------------------
 
-  let mockEnabled = false;
   let inspectOn = false;
   let manualTextSelectOn = false;
   let selectionDragOn = false;
@@ -201,6 +294,34 @@
   // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------
+
+  function resolvePinnedMatch(pin, contextText, visibleText) {
+    const capture = captures.find((c) => c.id === pin.captureId);
+    if (!capture) return null;
+    const hit = AVM.findMatches(String(pin.value), AVM.createSearchIndex([capture]), {
+      mode: "inspect",
+      maxResults: 100
+    }).find((m) => m.path === pin.path);
+    if (!hit) return null;
+    const ranked = AVM.rankMatches([hit], { pageUrl: location.href, contextText, visibleText });
+    ranked[0].pageText = visibleText;
+    ranked[0].pinned = true;
+    return ranked[0];
+  }
+
+  function savePin(pinKey, pin) {
+    pins.set(pinKey, pin);
+    saveSession();
+    invalidateMatches();
+    updateBanner();
+  }
+
+  function removePin(pinKey) {
+    pins.delete(pinKey);
+    saveSession();
+    invalidateMatches();
+    updateBanner();
+  }
 
   function h(tag, className, text) {
     const node = document.createElement(tag);
@@ -636,11 +757,10 @@ code, pre { font-family: var(--mono); }
     bannerMarks.title = "Toggle page-wide match outlines";
     bannerMarks.setAttribute("aria-pressed", "false");
     bannerMarks.addEventListener("click", toggleAutoMarks);
-    const bannerMock = h("button", "banner-marks banner-mock", "Unique mocks: Off");
+    const bannerMock = h("button", "banner-marks banner-mock", "Rules: 0 · Pins: 0");
     bannerMock.type = "button";
-    bannerMock.title = "Tag duplicate API values with unique tokens so each UI value maps to one path (changes page data)";
-    bannerMock.setAttribute("aria-pressed", "false");
-    bannerMock.addEventListener("click", toggleMock);
+    bannerMock.title = "Scoped mock rules and pinned sources; click to clear them";
+    bannerMock.addEventListener("click", clearScoped);
     const bannerStop = h("button", "banner-stop");
     bannerStop.type = "button";
     bannerStop.append(document.createTextNode("Stop"), h("kbd", null, "Esc"));
@@ -687,29 +807,6 @@ code, pre { font-family: var(--mono); }
     if (manualTextSelectOn) clearPendingHover();
     updateBanner();
   }
-  function setMock(enabled) {
-    const next = !!enabled;
-    if (next === mockEnabled) return buildState();
-    mockEnabled = next;
-    postMockState();
-    searchIndex = null;
-    searchDirty = true;
-    elementMatchCache = new WeakMap();
-    if (inspectOn) {
-      clearPendingHover();
-      if (ui) ui.drawer.hidden = true;
-      if (autoMarksOn) scanPage();
-      else clearMarks();
-    }
-    updateBanner();
-    return buildState();
-  }
-
-  function toggleMock() {
-    setMock(!mockEnabled);
-  }
-
-
   function toggleAutoMarks() {
     if (!inspectOn || !ui) return;
     autoMarksOn = !autoMarksOn;
@@ -893,8 +990,7 @@ code, pre { font-family: var(--mono); }
     ui.bannerTextSelect.setAttribute("aria-pressed", String(manualTextSelectOn));
     ui.bannerMarks.textContent = "Auto marks: " + (autoMarksOn ? "On" : "Off");
     ui.bannerMarks.setAttribute("aria-pressed", String(autoMarksOn));
-    ui.bannerMock.textContent = "Unique mocks: " + (mockEnabled ? "On" : "Off");
-    ui.bannerMock.setAttribute("aria-pressed", String(mockEnabled));
+    ui.bannerMock.textContent = "Rules: " + mockRules.length + " · Pins: " + pins.size;
   }
 
   // ---------------------------------------------------------------------------
@@ -1184,7 +1280,8 @@ code, pre { font-family: var(--mono); }
     const focus = selection.focusNode;
     const anchorElement = anchor && (anchor.nodeType === Node.ELEMENT_NODE ? anchor : anchor.parentElement);
     const focusElement = focus && (focus.nodeType === Node.ELEMENT_NODE ? focus : focus.parentElement);
-    const contextText = [anchorElement, focusElement].filter(Boolean).map(collectElementContext).join(" ");
+    const pinContext = collectElementContext(anchorElement || focusElement);
+    const pinKey = hashKey(searchText, pinContext);
     const rawMatches = AVM.findMatches(searchText, getSearchIndex(), {
       mode: "inspect",
       maxResults: 24,
@@ -1193,15 +1290,20 @@ code, pre { font-family: var(--mono); }
     attachRecordContext(rawMatches);
     const matches = AVM.rankMatches(rawMatches, {
       pageUrl: location.href,
-      contextText,
+      contextText: pinContext,
       visibleText: searchText
     });
     for (const match of matches) match.pageText = searchText;
+    const pin = pins.get(pinKey);
+    const pinnedMatch = pin ? resolvePinnedMatch(pin, pinContext, searchText) : null;
     renderDrawer({
       texts: [searchText],
-      matches,
-      total: matches.length,
+      matches: pinnedMatch ? [pinnedMatch] : matches,
+      total: pinnedMatch ? 1 : matches.length,
       selection: true,
+      pinKey,
+      pinned: !!pinnedMatch,
+      unpinnedMatches: matches,
       truncated: selectedText.length > searchText.length
     });
   }
@@ -1251,13 +1353,7 @@ code, pre { font-family: var(--mono); }
     return texts;
   }
 
-  function findMatchesForElement(el, textOverride, mode) {
-    const texts = textOverride === undefined ? collectElementTexts(el) : [textOverride];
-    const contextText = collectElementContext(el);
-    const matchMode = mode || "inspect";
-    const cached = elementMatchCache.get(el);
-    if (cached && cached.mode === matchMode && cached.contextText === contextText && sameTextList(cached.texts, texts)) return cached.result;
-
+  function computeMatches(texts, contextText, matchMode) {
     const index = getSearchIndex();
     const byKey = new Map();
     for (const text of texts) {
@@ -1275,8 +1371,7 @@ code, pre { font-family: var(--mono); }
         }
       }
     }
-
-    const matches = Array.from(byKey.values()).sort((a, b) => {
+    return Array.from(byKey.values()).sort((a, b) => {
       if (a.score !== b.score) return b.score - a.score;
       if (a.tier !== b.tier) return a.tier - b.tier;
       const aLength = String(a.value).length;
@@ -1284,8 +1379,34 @@ code, pre { font-family: var(--mono); }
       if (aLength !== bLength) return bLength - aLength;
       return (b.time || 0) - (a.time || 0);
     });
-    const result = { texts, matches };
+  }
+
+  function findMatchesForElement(el, textOverride, mode) {
+    const texts = textOverride === undefined ? collectElementTexts(el) : [textOverride];
+    const contextText = collectElementContext(el);
+    const matchMode = mode || "inspect";
+    const pinKey = hashKey(texts[0], contextText);
+    const cached = elementMatchCache.get(el);
+    if (cached && cached.mode === matchMode && cached.contextText === contextText && sameTextList(cached.texts, texts)) {
+      if (matchMode === "inspect") {
+        const pin = pins.get(pinKey);
+        if (pin) {
+          const pinnedMatch = resolvePinnedMatch(pin, contextText, texts[0]);
+          if (pinnedMatch) return { texts, matches: [pinnedMatch], unpinnedMatches: cached.result.matches, pinKey, pinned: true };
+        }
+      }
+      return cached.result;
+    }
+    const matches = computeMatches(texts, contextText, matchMode);
+    const result = { texts, matches, pinKey };
     elementMatchCache.set(el, { contextText, texts, result, mode: matchMode });
+    if (matchMode === "inspect") {
+      const pin = pins.get(pinKey);
+      if (pin) {
+        const pinnedMatch = resolvePinnedMatch(pin, contextText, texts[0]);
+        if (pinnedMatch) return { texts, matches: [pinnedMatch], unpinnedMatches: matches, pinKey, pinned: true };
+      }
+    }
     return result;
   }
 
@@ -1302,7 +1423,7 @@ code, pre { font-family: var(--mono); }
     clearPendingHover();
     const textPart = Number.isFinite(x) && Number.isFinite(y) ? textPartAtPoint(el, x, y) : null;
     const result = findMatchesForElement(el, textPart ? textPart.text : undefined);
-    renderDrawer({ texts: result.texts, matches: result.matches, total: result.matches.length });
+    renderDrawer({ texts: result.texts, matches: result.matches, total: result.matches.length, pinKey: result.pinKey, pinned: result.pinned });
   }
 
   // ---------------------------------------------------------------------------
@@ -1355,7 +1476,7 @@ code, pre { font-family: var(--mono); }
     return text;
   }
 
-  function renderMatchCard(match, capture, candidateNumber, candidateTotal) {
+  function renderMatchCard(match, capture, candidateNumber, candidateTotal, info) {
     const color = colorForCapture(match.captureId);
     const card = h("article", "m-card");
     card.style.setProperty("--c", color);
@@ -1455,6 +1576,44 @@ code, pre { font-family: var(--mono); }
     copyUrl.type = "button";
     copyUrl.addEventListener("click", () => copyText(match.url, copyUrl));
     actions.append(copyPath, copyUrl);
+    if (info && info.pinKey && info.total > 1) {
+      const pinBtn = h("button", "copy-btn", "Pin this source");
+      pinBtn.type = "button";
+      pinBtn.title = "Force this UI value to resolve only to this API source (no data changes)";
+      pinBtn.addEventListener("click", () => {
+        savePin(info.pinKey, { key: info.pinKey, captureId: match.captureId, path: match.path, value: match.value, url: match.url });
+        renderDrawer({
+          ...info,
+          matches: [match],
+          total: 1,
+          pinned: true,
+          unpinnedMatches: info.matches,
+          notice: "Pinned to " + match.method + " " + displayUrl(match.url) + " · " + match.path + ". This UI value now resolves 1 of 1 without changing page data."
+        });
+      });
+      actions.append(pinBtn);
+    }
+    if (info && info.total > 1) {
+      const map = capture.mockMap;
+      const original = map && Object.prototype.hasOwnProperty.call(map, match.path) ? map[match.path] : match.value;
+      const mockable = typeof original === "string" || (typeof original === "number" && Number.isFinite(original));
+      const existingRule = mockable && mockRules.some((r) => r.url === capture.url && r.path === match.path && r.value === original);
+      const mockBtn = h("button", "copy-btn", existingRule ? "Mocked · reload" : "Mock this value");
+      mockBtn.type = "button";
+      mockBtn.disabled = !mockable || existingRule;
+      mockBtn.title = "Tag only this leaf in future responses (changes page data; reload to apply)";
+      mockBtn.addEventListener("click", async () => {
+        const created = await addMockRule({ url: capture.url, path: match.path, value: original, existingNumbers: capture.json });
+        updateBanner();
+        renderDrawer({
+          ...info,
+          notice: created.ok
+            ? "Tagged " + match.path + " → " + formatValueDisplay({ value: created.rule.token, type: typeof created.rule.token }) + ". Reload the page or refresh data to see unique values across responses."
+            : created.reason
+        });
+      });
+      actions.append(mockBtn);
+    }
     card.append(actions);
 
     const details = h("details", "m-resp");
@@ -1634,6 +1793,7 @@ code, pre { font-family: var(--mono); }
   }
 
   function renderDrawer(info) {
+    lastDrawerInfo = info;
     const drawer = ui.drawer;
     drawer.replaceChildren();
     drawer.hidden = false;
@@ -1685,11 +1845,31 @@ code, pre { font-family: var(--mono); }
     } else {
       const section = h("div", "d-section");
       const shown = Math.min(info.total, DRAWER_MATCH_LIMIT);
-      const candidateLabel = info.total === 1 ? "1 candidate match" : info.total + " candidate matches";
+      const candidateLabel = info.pinned
+        ? "Pinned source · 1 of 1"
+        : info.total === 1
+          ? "1 candidate match"
+          : info.total + " candidate matches";
       section.append(
         h("div", "d-section-title", candidateLabel + (info.total > shown ? " · showing " + shown : ""))
       );
-      if (info.total > 1) {
+      if (info.notice) section.append(h("div", "d-rank-hint", info.notice));
+      if (info.pinned && info.pinKey) {
+        const unpinBtn = h("button", "copy-btn", "Unpin · show all candidates");
+        unpinBtn.type = "button";
+        unpinBtn.addEventListener("click", () => {
+          removePin(info.pinKey);
+          const restored = info.unpinnedMatches || info.matches;
+          renderDrawer({
+            ...info,
+            matches: restored,
+            total: restored.length,
+            pinned: false,
+            notice: "Unpinned. Showing all heuristic candidates again."
+          });
+        });
+        section.append(unpinBtn);
+      } else if (info.total > 1) {
         const firstValue = AVM.normalizeText(String(info.matches[0].value || "")).toLowerCase();
         const sameValueCount = info.matches.filter((m) => AVM.normalizeText(String(m.value || "")).toLowerCase() === firstValue).length;
         const ambiguous = sameValueCount > 1;
@@ -1698,7 +1878,7 @@ code, pre { font-family: var(--mono); }
             "div",
             "d-rank-hint",
             ambiguous
-              ? "Ambiguous value (" + sameValueCount + " candidates share the same value). Same-record fields and nearby UI context help pick the right one. Score is heuristic, not a probability."
+              ? "Ambiguous value (" + sameValueCount + " candidates share the same value). Pin this source for an immediate 1-of-1 match, or mock this value to tag only that leaf in future responses (requires reload). Score is heuristic, not a probability."
               : "Match type sets the score band; UI, JSON-path, request, and same-record context add points. Not a probability. Ties prefer longer values, then newer responses."
           )
         );
@@ -1707,7 +1887,7 @@ code, pre { font-family: var(--mono); }
       for (const match of info.matches.slice(0, DRAWER_MATCH_LIMIT)) {
         const capture = captures.find((c) => c.id === match.captureId);
         if (!capture) continue;
-        list.append(renderMatchCard(match, capture, list.children.length + 1, info.total));
+        list.append(renderMatchCard(match, capture, list.children.length + 1, info.total, info));
       }
       section.append(list);
       body.append(section);
@@ -1767,7 +1947,7 @@ code, pre { font-family: var(--mono); }
     inspectOn = true;
     autoMarksOn = false;
     ensureUi();
-    postMockState();
+    postMockRules();
     attachListeners();
   }
 
@@ -1806,7 +1986,7 @@ code, pre { font-family: var(--mono); }
     searchIndex = null;
     searchDirty = true;
     elementMatchCache = new WeakMap();
-    postMockState();
+
     if (inspectOn) {
       if (ui) ui.drawer.hidden = true;
       clearPendingHover();
@@ -1820,7 +2000,9 @@ code, pre { font-family: var(--mono); }
     return {
       ok: true,
       inspectEnabled: inspectOn,
-      mockEnabled,
+
+      mockRules: mockRules.map((r) => ({ url: r.url, path: r.path, value: r.value, token: r.token })),
+      pins: Array.from(pins.values()),
       captures: captures.map((capture) => ({
         id: capture.id,
         method: capture.method,
@@ -1843,8 +2025,42 @@ code, pre { font-family: var(--mono); }
         if (message.enabled) enableInspect();
         else disableInspect();
         sendResponse(buildState());
-      } else if (message.type === "avm:mock") {
-        sendResponse(setMock(message.enabled));
+      } else if (message.type === "avm:mockRule") {
+        addMockRule(message).then((result) => {
+          updateBanner();
+          sendResponse({ ok: result.ok, reason: result.reason || null, rule: result.rule || null, state: buildState() });
+        });
+        return true;
+      } else if (message.type === "avm:pin") {
+        const pinKey = lastDrawerInfo && lastDrawerInfo.pinKey;
+        const capture = captures.find((c) => c.id === message.captureId);
+        if (!pinKey || !capture || typeof message.path !== "string") {
+          sendResponse({ ok: false, reason: "Inspect an ambiguous value first, then pin one of its candidates." });
+          return;
+        }
+        const value = AVM.getByPath(capture.json, message.path);
+        if (value == null || typeof value === "object") {
+          sendResponse({ ok: false, reason: "Pinned path must resolve to a scalar value." });
+          return;
+        }
+        const pin = { key: pinKey, captureId: capture.id, path: message.path, value, url: capture.url };
+        savePin(pinKey, pin);
+        if (ui && !ui.drawer.hidden && lastDrawerInfo) {
+          const match = resolvePinnedMatch(pin, "", lastDrawerInfo.texts[0] || String(value));
+          if (match) {
+            renderDrawer({
+              ...lastDrawerInfo,
+              matches: [match],
+              total: 1,
+              pinned: true,
+              unpinnedMatches: lastDrawerInfo.matches,
+              notice: "Pinned to " + match.method + " " + displayUrl(match.url) + " · " + match.path + "."
+            });
+          }
+        }
+        sendResponse({ ok: true, pin, state: buildState() });
+      } else if (message.type === "avm:mockClear") {
+        sendResponse(clearScoped());
       } else if (message.type === "avm:clear") {
         clearAllCaptures();
         sendResponse(buildState());
@@ -1854,5 +2070,7 @@ code, pre { font-family: var(--mono); }
     }
   });
 
+  loadSession();
+  postMockRules();
   notifyBadge();
 })();

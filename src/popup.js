@@ -5,7 +5,8 @@
 
   const els = {
     toggle: $("inspect-toggle"),
-    mockToggle: $("mock-toggle"),
+    mockDesc: $("mock-desc"),
+    mockClear: $("mock-clear"),
     status: $("status"),
     statCaptures: $("stat-captures"),
     statValues: $("stat-values"),
@@ -19,7 +20,8 @@
     tabId: null,
     connected: false,
     inspectEnabled: false,
-    mockEnabled: false,
+    ruleCount: 0,
+    pinCount: 0,
     captures: [],
     error: null,
     busy: false
@@ -84,8 +86,11 @@
 
     els.toggle.disabled = !connected || state.busy;
     els.toggle.setAttribute("aria-checked", state.inspectEnabled ? "true" : "false");
-    els.mockToggle.disabled = !connected || state.busy;
-    els.mockToggle.setAttribute("aria-checked", state.mockEnabled ? "true" : "false");
+    els.mockDesc.textContent =
+      state.ruleCount + " mock rule" + (state.ruleCount === 1 ? "" : "s") +
+      " · " + state.pinCount + " pinned source" + (state.pinCount === 1 ? "" : "s") +
+      ". Pin or mock an ambiguous value in the details panel.";
+    els.mockClear.disabled = !connected || state.busy || (state.ruleCount === 0 && state.pinCount === 0);
 
     if (state.error === "unreachable") {
       els.status.hidden = false;
@@ -138,7 +143,8 @@
       state.connected = false;
       state.error = "no-tab";
       state.inspectEnabled = false;
-      state.mockEnabled = false;
+      state.ruleCount = 0;
+      state.pinCount = 0;
       state.captures = [];
       render();
       return;
@@ -151,20 +157,23 @@
         state.connected = true;
         state.error = null;
         state.inspectEnabled = !!response.inspectEnabled;
-        state.mockEnabled = !!response.mockEnabled;
+        state.ruleCount = Array.isArray(response.mockRules) ? response.mockRules.length : 0;
+        state.pinCount = Array.isArray(response.pins) ? response.pins.length : 0;
         state.captures = Array.isArray(response.captures) ? response.captures : [];
       } else {
         state.connected = false;
         state.error = "unreachable";
         state.inspectEnabled = false;
-        state.mockEnabled = false;
+        state.ruleCount = 0;
+        state.pinCount = 0;
         state.captures = [];
       }
     } catch {
       state.connected = false;
       state.error = "unreachable";
       state.inspectEnabled = false;
-      state.mockEnabled = false;
+      state.ruleCount = 0;
+      state.pinCount = 0;
       state.captures = [];
     }
 
@@ -173,7 +182,8 @@
       state.connected,
       state.error,
       state.inspectEnabled,
-      state.mockEnabled,
+      state.ruleCount,
+      state.pinCount,
       state.busy,
       state.captures.map((c) => [c.id, c.status, c.valueCount])
     ]);
@@ -218,14 +228,12 @@
     state.busy = false;
     await refresh(true);
   }
-  async function toggleMock() {
+  async function clearScoped() {
     if (!state.connected || state.busy || state.tabId == null) return;
     state.busy = true;
     render();
-    const next = !state.mockEnabled;
     try {
-      const response = await chrome.tabs.sendMessage(state.tabId, { type: "avm:mock", enabled: next });
-      if (response && response.ok) state.mockEnabled = !!response.mockEnabled;
+      await chrome.tabs.sendMessage(state.tabId, { type: "avm:mockClear" });
     } catch {
       state.error = "unreachable";
       state.connected = false;
@@ -236,7 +244,7 @@
 
 
   els.toggle.addEventListener("click", toggleInspect);
-  els.mockToggle.addEventListener("click", toggleMock);
+  els.mockClear.addEventListener("click", clearScoped);
   els.clearBtn.addEventListener("click", clearCaptures);
 
   refresh(true).then(() => {

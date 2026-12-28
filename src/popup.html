@@ -26,13 +26,13 @@
         </span>
       </button>
 
-      <button id="mock-toggle" class="inspect-card" type="button" role="switch" aria-checked="false" disabled>
-        <span class="toggle-track" aria-hidden="true"><span class="toggle-knob"></span></span>
+      <div class="inspect-card scoped-card">
         <span class="inspect-copy">
-          <span class="inspect-title">Unique value mocks</span>
-          <span class="inspect-desc" id="mock-desc">Optional: tag API values with unique tokens so each UI value maps to 1 response/path. Changes the data shown by the page.</span>
+          <span class="inspect-title">Scoped disambiguation</span>
+          <span class="inspect-desc" id="mock-desc">0 mock rules · 0 pinned sources. Pin or mock an ambiguous value in the details panel.</span>
         </span>
-      </button>
+        <button id="mock-clear" class="link-btn" type="button" disabled>Clear</button>
+      </div>
 
       <section id="status" class="status" hidden></section>
 

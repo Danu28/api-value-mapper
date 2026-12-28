@@ -1078,20 +1078,69 @@ try {
   const badge = await sw.evaluate(`chrome.action.getBadgeText({ tabId: ${demoTabId} })`);
   assert.equal(badge, "", "badge should be empty after clearing captures");
 
-  step("Opt-in unique-value mocks produce a 1-of-1 match with original provenance");
-  const mockOffState = await sendToTab({ type: "avm:state" });
-  assert.equal(mockOffState.mockEnabled, false);
-  const mockOnState = await sendToTab({ type: "avm:mock", enabled: true });
-  assert.equal(mockOnState.mockEnabled, true);
-  const mockRefreshPoint = await centerOf(page, `document.getElementById("refresh-btn")`);
-  await clickAt(page, mockRefreshPoint.x, mockRefreshPoint.y);
+  step("Pinning an ambiguous source gives 1 of 1 without changing page data");
+  await sendToTab({ type: "avm:inspect", enabled: false });
+  const refPoint = await centerOf(page, `document.getElementById("refresh-btn")`);
+  await clickAt(page, refPoint.x, refPoint.y);
+  await waitFor("fresh captures", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state && state.captures.length >= 5;
+  }, 5000);
+  await sendToTab({ type: "avm:inspect", enabled: true });
+  const nameBefore = await page.evaluate(`document.getElementById("user-name").textContent`);
+  assert.equal(nameBefore, "Maya Chen");
+  const profileNamePoint = await centerOfText(page, `document.getElementById("user-name")`, "Maya");
+  await clickAt(page, profileNamePoint.x, profileNamePoint.y);
+  const pinBtnPoint = await page.evaluate(`(() => {
+    const btn = document.querySelector("#avm-host").shadowRoot.querySelector(".m-card .pin-btn") || Array.from(document.querySelector("#avm-host").shadowRoot.querySelectorAll(".m-card .copy-btn")).find((b) => b.textContent === "Pin this source");
+    if (!btn) return null;
+    const r = btn.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  assert.ok(pinBtnPoint, "Pin this source action should be offered for ambiguous values");
+  await clickAt(page, pinBtnPoint.x, pinBtnPoint.y);
+  const pinnedDrawer = await waitFor("pinned drawer", async () => {
+    const info = await page.evaluate(`(() => {
+      const sr = document.querySelector("#avm-host").shadowRoot;
+      return {
+        title: sr.querySelector(".d-section-title") ? sr.querySelector(".d-section-title").textContent : "",
+        cards: sr.querySelectorAll(".m-card").length
+      };
+    })()`);
+    return /Pinned source · 1 of 1/.test(info.title) ? info : null;
+  }, 4000);
+  assert.equal(pinnedDrawer.cards, 1);
+  assert.equal(await page.evaluate(`document.getElementById("user-name").textContent`), "Maya Chen");
+
+  step("Surgical mock rule tags only one leaf and survives a reload");
+  const ruleResult = await sendToTab({
+    type: "avm:mockRule",
+    url: demoUrl + "api/profile",
+    path: "data.user.name",
+    value: "Maya Chen"
+  });
+  assert.equal(ruleResult.ok, true);
+  const guardResult = await sendToTab({
+    type: "avm:mockRule",
+    url: demoUrl + "api/orders",
+    path: "data.orders[0].id",
+    value: "ORD-1042"
+  });
+  assert.equal(guardResult.ok, false);
+  assert.match(guardResult.reason, /Identifier-like/);
+  const bannerMockText = await page.evaluate(`document.querySelector("#avm-host").shadowRoot.querySelector(".banner-mock").textContent`);
+  assert.equal(bannerMockText, "Rules: 1 · Pins: 1");
+  await sendToTab({ type: "avm:inspect", enabled: false });
+  const refreshForMock = await centerOf(page, `document.getElementById("refresh-btn")`);
+  await clickAt(page, refreshForMock.x, refreshForMock.y);
   await waitFor("mocked user name to render", async () => {
     const text = await page.evaluate(`document.getElementById("user-name").textContent`);
     return /^U\d{3}-Maya Chen$/.test(text);
   }, 5000);
+  const otherOwner = await page.evaluate(`document.getElementById("orders-body").textContent`);
+  assert.match(otherOwner, /Maya Chen/);
+  assert.doesNotMatch(otherOwner, /U\d{3}-Maya Chen/);
   await sendToTab({ type: "avm:inspect", enabled: true });
-  const bannerMockText = await page.evaluate(`document.querySelector("#avm-host").shadowRoot.querySelector(".banner-mock").textContent`);
-  assert.equal(bannerMockText, "Unique mocks: On");
   const mockedNamePoint = await centerOfText(page, `document.getElementById("user-name")`, "U");
   await clickAt(page, mockedNamePoint.x, mockedNamePoint.y);
   const mockDrawer = await waitFor("mocked drawer", async () => {
@@ -1108,8 +1157,9 @@ try {
   }, 5000);
   assert.equal(mockDrawer.candidates, 1);
   assert.match(mockDrawer.apiValue, /^= "U\d{3}-Maya Chen" · original "Maya Chen"$/);
-  const mockOffAgain = await sendToTab({ type: "avm:mock", enabled: false });
-  assert.equal(mockOffAgain.mockEnabled, false);
+  const clearedScoped = await sendToTab({ type: "avm:mockClear" });
+  assert.equal(clearedScoped.mockRules.length, 0);
+  assert.equal(clearedScoped.pins.length, 0);
 
   console.log("\nE2E PASSED");
 } catch (error) {

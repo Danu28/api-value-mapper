@@ -13,23 +13,61 @@
   const MAX_BODY_BYTES = 600 * 1024;
   const MAX_BODY_CHARS = 600 * 1024;
   const MAX_REQUEST_BODY_CHARS = 20 * 1024;
-  let mockEnabled = false;
+  let mockRules = [];
   let mockState = null;
+
+  function setMockRules(rules) {
+    mockRules = Array.isArray(rules)
+      ? rules.filter((rule) => rule && typeof rule.url === "string" && typeof rule.path === "string")
+      : [];
+    if (globalThis.AVM_MOCK) mockState = globalThis.AVM_MOCK.createMockState(mockRules);
+  }
+
+  function ruleKey(rule) {
+    return rule.url + "\u0000" + rule.path + "\u0000" + String(rule.value);
+  }
 
   window.addEventListener("message", (event) => {
     if (event.source !== window) return;
     const data = event.data;
-    if (!data || data.source !== SOURCE || data.kind !== "mock") return;
-    mockEnabled = !!data.enabled;
-    mockState = mockEnabled && globalThis.AVM_MOCK ? globalThis.AVM_MOCK.createMockState() : null;
+    if (!data || data.source !== SOURCE) return;
+    if (data.kind === "mockRules") {
+      setMockRules(data.rules);
+    } else if (data.kind === "createMockRule") {
+      const result = globalThis.AVM_MOCK
+        ? globalThis.AVM_MOCK.createRule(data.spec, mockState)
+        : { ok: false, reason: "Unique-value mocks are unavailable." };
+      if (result.ok && !mockRules.some((r) => ruleKey(r) === ruleKey(result.rule))) {
+        mockRules.push(result.rule);
+      }
+      try {
+        window.postMessage(
+          {
+            source: SOURCE,
+            kind: "mockRuleResult",
+            requestId: data.requestId,
+            ok: result.ok,
+            reason: result.reason || null,
+            rule: result.rule || null,
+            rules: mockRules.slice()
+          },
+          "*"
+        );
+      } catch {
+        /* never break the page */
+      }
+    }
   });
 
+  function hasRulesForUrl(url) {
+    if (!mockRules.length || !globalThis.AVM_MOCK) return false;
+    return mockRules.some((rule) => rule.url === url);
+  }
 
-  function applyMock(json) {
-    if (!mockEnabled || !globalThis.AVM_MOCK || !json || typeof json !== "object") return null;
+  function applyRulesToJson(json, meta) {
+    if (!hasRulesForUrl(meta.url)) return null;
     try {
-      if (!mockState) mockState = globalThis.AVM_MOCK.createMockState();
-      return globalThis.AVM_MOCK.mockUniqueValues(json, { state: mockState });
+      return globalThis.AVM_MOCK.applyRules(json, { url: meta.url, rules: mockRules });
     } catch {
       return null;
     }
@@ -47,8 +85,11 @@
       const text = result.text.length > MAX_BODY_CHARS ? result.text.slice(0, MAX_BODY_CHARS) : result.text;
       const parsed = parseJsonObject(text);
       if (!parsed) return res;
-      const mocked = applyMock(parsed);
-      if (!mocked) return res;
+      const mocked = applyRulesToJson(parsed, meta);
+      if (!mocked) {
+        captureFetchResponse(meta, res);
+        return res;
+      }
       const mockedText = JSON.stringify(mocked.json);
       const headers = new Headers(res.headers);
       headers.delete("content-length");
@@ -71,35 +112,38 @@
     }
   }
 
+
   function installMockXhrGetters(xhr, meta) {
     const textDesc = Object.getOwnPropertyDescriptor(xhrProto, "responseText");
     const respDesc = Object.getOwnPropertyDescriptor(xhrProto, "response");
-    let cached = null;
+    let cached = false;
+    let result = null;
     function ensureMocked() {
-      if (cached || xhr.readyState !== 4) return cached;
+      if (cached || xhr.readyState !== 4) return result;
+      cached = true;
       try {
         const responseType = xhr.responseType;
         if (responseType === "" || responseType === "text") {
           const raw = textDesc && textDesc.get ? textDesc.get.call(xhr) : "";
           const parsed = parseJsonObject(raw);
           if (parsed) {
-            const mocked = applyMock(parsed);
+            const mocked = applyRulesToJson(parsed, meta);
             if (mocked) {
               const text = JSON.stringify(mocked.json);
-              cached = { text, response: text, map: mocked.map };
+              result = { text, response: text, map: mocked.map };
             }
           }
         } else if (responseType === "json") {
           const raw = respDesc && respDesc.get ? respDesc.get.call(xhr) : null;
           if (raw && typeof raw === "object") {
-            const mocked = applyMock(raw);
-            if (mocked) cached = { text: JSON.stringify(mocked.json), response: mocked.json, map: mocked.map };
+            const mocked = applyRulesToJson(raw, meta);
+            if (mocked) result = { text: JSON.stringify(mocked.json), response: mocked.json, map: mocked.map };
           }
         }
       } catch {
-        /* leave the native response unchanged */
+        result = null;
       }
-      return cached;
+      return result;
     }
     if (textDesc && textDesc.get) {
       Object.defineProperty(xhr, "responseText", {
@@ -123,23 +167,27 @@
       "loadend",
       function apiValueMapperMockLoadEnd() {
         try {
-          const result = ensureMocked();
-          if (!result || result.text.length > MAX_BODY_CHARS) return;
-          const contentType = xhr.getResponseHeader("content-type") || "";
-          if (!shouldAttemptCapture(contentType)) return;
-          postCapture({
-            method: meta.method,
-            url: meta.url,
-            status: xhr.status,
-            statusText: xhr.statusText,
-            contentType,
-            requestBody: meta.requestBody,
-            operationName: meta.operationName,
-            responseText: result.text,
-            mockMap: result.map,
-            time: Date.now(),
-            durationMs: Math.round(performance.now() - meta.start)
-          });
+          const mocked = ensureMocked();
+          if (mocked) {
+            if (mocked.text.length > MAX_BODY_CHARS) return;
+            const contentType = xhr.getResponseHeader("content-type") || "";
+            if (!shouldAttemptCapture(contentType)) return;
+            postCapture({
+              method: meta.method,
+              url: meta.url,
+              status: xhr.status,
+              statusText: xhr.statusText,
+              contentType,
+              requestBody: meta.requestBody,
+              operationName: meta.operationName,
+              responseText: mocked.text,
+              mockMap: mocked.map,
+              time: Date.now(),
+              durationMs: Math.round(performance.now() - meta.start)
+            });
+            return;
+          }
+          captureXhrResponse(xhr, meta);
         } catch {
           /* ignore */
         }
@@ -147,6 +195,33 @@
       { once: true }
     );
   }
+
+  function captureXhrResponse(xhr, meta) {
+    const responseType = xhr.responseType;
+    let text = null;
+    if (responseType === "" || responseType === "text") {
+      text = xhr.responseText;
+    } else if (responseType === "json") {
+      text = xhr.response == null ? null : JSON.stringify(xhr.response);
+    }
+    if (typeof text !== "string" || text.length === 0 || text.length > MAX_BODY_CHARS) return;
+    const contentType = xhr.getResponseHeader("content-type") || "";
+    if (!shouldAttemptCapture(contentType)) return;
+    if (!parseJsonObject(text)) return;
+    postCapture({
+      method: meta.method,
+      url: meta.url,
+      status: xhr.status,
+      statusText: xhr.statusText,
+      contentType,
+      requestBody: meta.requestBody,
+      operationName: meta.operationName,
+      responseText: text,
+      time: Date.now(),
+      durationMs: Math.round(performance.now() - meta.start)
+    });
+  }
+
 
 
   function postCapture(capture) {
@@ -314,7 +389,7 @@
         meta = null;
       }
       const promise = originalFetch.apply(this, arguments);
-      if (mockEnabled && meta) return promise.then((res) => mockFetchResponse(meta, res));
+      if (meta && hasRulesForUrl(meta.url)) return promise.then((res) => mockFetchResponse(meta, res));
       if (meta) {
         try {
           promise.then(
@@ -362,36 +437,14 @@
         }
         meta.start = performance.now();
         const xhr = this;
-        if (mockEnabled) {
+        if (hasRulesForUrl(meta.url)) {
           installMockXhrGetters(xhr, meta);
         } else {
           xhr.addEventListener(
             "loadend",
             function apiValueMapperOnLoadEnd() {
               try {
-                const responseType = xhr.responseType;
-                let text = null;
-                if (responseType === "" || responseType === "text") {
-                  text = xhr.responseText;
-                } else if (responseType === "json") {
-                  text = xhr.response == null ? null : JSON.stringify(xhr.response);
-                }
-                if (typeof text !== "string" || text.length === 0 || text.length > MAX_BODY_CHARS) return;
-                const contentType = xhr.getResponseHeader("content-type") || "";
-                if (!shouldAttemptCapture(contentType)) return;
-                if (!parseJsonObject(text)) return;
-                postCapture({
-                  method: meta.method,
-                  url: meta.url,
-                  status: xhr.status,
-                  statusText: xhr.statusText,
-                  contentType,
-                  requestBody: meta.requestBody,
-                  operationName: meta.operationName,
-                  responseText: text,
-                  time: Date.now(),
-                  durationMs: Math.round(performance.now() - meta.start)
-                });
+                captureXhrResponse(xhr, meta);
               } catch {
                 /* ignore */
               }

@@ -1,6 +1,7 @@
 /*
- * Optional unique-value mocking for duplicate-heavy testing sessions.
- * Pure data transform: usable in the MAIN world, isolated world, and Node tests.
+ * Optional targeted unique-value mocking for duplicate-heavy testing sessions.
+ * Rules are created from an ambiguous match (URL + JSON path + original value) and
+ * applied only to matching leaves. Pure data transform: MAIN world, isolated world, Node.
  */
 (function (root, factory) {
   const api = factory();
@@ -13,6 +14,8 @@
   const MAX_DEPTH = 12;
   const MAX_STRING_LENGTH = 300;
   const NOISE_VALUES = new Set(["true", "false", "null", "undefined", "nan", "n/a", "na", "none"]);
+  const IDENTIFIER_WORD = /(?:^|[._\-])(?:id|ids|key|token|secret|url|uri|href|slug|sku|code|hash|guid|uuid|auth|session)(?:$|[._\-])/i;
+  const IDENTIFIER_CAMEL = /[a-z](?:Id|Ids|Key|Token|Url|Uri|Href|Slug|Sku|Code|Hash|Guid|Uuid|Secret|Auth|Session)$/;
 
   function isIdentifier(key) {
     return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key);
@@ -28,83 +31,124 @@
     return String(value == null ? "" : value).replace(/\s+/g, " ").trim();
   }
 
-  function createMockState() {
-    return {
-      prefixSeq: 0,
-      numberSeq: 0,
-      usedNumbers: new Set(),
-      usedPrefixes: new Set()
-    };
+  function lastKey(path) {
+    const parts = String(path || "").split(".");
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const bracket = parts[i].indexOf("[");
+      const key = bracket >= 0 ? parts[i].slice(0, bracket) : parts[i];
+      if (key) return key.replace(/^\["|"\]$/g, "");
+    }
+    return "";
   }
 
-  function collectNumbers(node, state, depth) {
-    if (node == null || depth > MAX_DEPTH) return;
+  function isIdentifierPath(path) {
+    const key = lastKey(path);
+    return IDENTIFIER_WORD.test(key) || IDENTIFIER_CAMEL.test(key);
+  }
+
+  function createMockState(rules) {
+    const state = { prefixSeq: 0, numberSeq: 0, usedNumbers: new Set(), usedPrefixes: new Set() };
+    for (const rule of rules || []) {
+      if (typeof rule.token === "string") {
+        const match = /^U(\d{3})-/.exec(rule.token);
+        if (match) {
+          state.prefixSeq = Math.max(state.prefixSeq, Number(match[1]));
+          state.usedPrefixes.add(match[0].slice(0, 4));
+        }
+      } else if (typeof rule.token === "number") {
+        state.usedNumbers.add(rule.token);
+      }
+      if (typeof rule.value === "number") state.usedNumbers.add(rule.value);
+    }
+    return state;
+  }
+
+  function collectNumbers(node, used, depth) {
+    if (node == null || depth > MAX_DEPTH || used.size > MAX_LEAVES) return;
     if (typeof node === "number" && Number.isFinite(node)) {
-      state.usedNumbers.add(node);
+      used.add(node);
       return;
     }
     if (typeof node !== "object") return;
     if (Array.isArray(node)) {
-      for (let i = 0; i < node.length; i++) collectNumbers(node[i], state, depth + 1);
+      for (let i = 0; i < node.length; i++) collectNumbers(node[i], used, depth + 1);
       return;
     }
-    for (const key of Object.keys(node)) collectNumbers(node[key], state, depth + 1);
+    for (const key of Object.keys(node)) collectNumbers(node[key], used, depth + 1);
   }
 
-  function mockUniqueValues(json, options) {
-    const opts = options || {};
-    const maxLeaves = opts.maxLeaves == null ? MAX_LEAVES : opts.maxLeaves;
-    const maxDepth = opts.maxDepth == null ? MAX_DEPTH : opts.maxDepth;
-    const state = opts.state || createMockState();
-    const map = {};
-    const stats = { leaves: 0, changed: 0, strings: 0, numbers: 0, ununiquifiable: 0 };
-
-    function nextPrefix() {
+  function createRule(spec, state) {
+    const rule = spec || {};
+    const url = typeof rule.url === "string" ? rule.url : "";
+    const path = typeof rule.path === "string" ? rule.path : "";
+    const value = rule.value;
+    if (!url || !path) return { ok: false, reason: "A response URL and JSON path are required." };
+    if (typeof value !== "string" && !(typeof value === "number" && Number.isFinite(value))) {
+      return { ok: false, reason: "Only string and finite number values can be tagged." };
+    }
+    if (!rule.allowIdentifier && isIdentifierPath(path)) {
+      return { ok: false, reason: "Identifier-like field (" + lastKey(path) + ") is protected; it can break follow-up requests." };
+    }
+    const mockState = state || createMockState();
+    if (typeof value === "string") {
+      const normalized = normalizeText(value);
+      if (!normalized || normalized.length > MAX_STRING_LENGTH || NOISE_VALUES.has(normalized.toLowerCase())) {
+        return { ok: false, reason: "This string is empty, too long, or a constant that must stay unchanged." };
+      }
       let prefix;
       do {
-        prefix = "U" + String(++state.prefixSeq).padStart(3, "0");
-      } while (state.usedPrefixes.has(prefix));
-      state.usedPrefixes.add(prefix);
-      return prefix;
+        prefix = "U" + String(++mockState.prefixSeq).padStart(3, "0");
+      } while (mockState.usedPrefixes.has(prefix));
+      mockState.usedPrefixes.add(prefix);
+      return { ok: true, rule: { url, path, value, token: prefix + "-" + value } };
     }
+    if (!mockState.usedNumbers.size && rule.existingNumbers) {
+      collectNumbers(rule.existingNumbers, mockState.usedNumbers, 0);
+    } else if (rule.existingNumbers) {
+      const extra = new Set();
+      collectNumbers(rule.existingNumbers, extra, 0);
+      for (const number of extra) mockState.usedNumbers.add(number);
+    }
+    const decimals = String(value).split(".")[1];
+    const precision = Math.max(decimals ? decimals.length : 0, 2);
+    const step = Math.pow(10, -precision);
+    let token;
+    do {
+      token = Number((value + ++mockState.numberSeq * step).toFixed(precision));
+    } while (mockState.usedNumbers.has(token));
+    mockState.usedNumbers.add(token);
+    return { ok: true, rule: { url, path, value, token } };
+  }
 
-    function nextNumber(value) {
-      const decimals = String(value).split(".")[1];
-      const precision = Math.max(decimals ? decimals.length : 0, 2);
-      const step = Math.pow(10, -precision);
-      let candidate;
-      do {
-        candidate = Number((value + ++state.numberSeq * step).toFixed(precision));
-      } while (state.usedNumbers.has(candidate));
-      state.usedNumbers.add(candidate);
-      return candidate;
+  function applyRules(json, options) {
+    const opts = options || {};
+    const rules = (opts.rules || []).filter((rule) => rule.url === opts.url);
+    if (!rules.length || !json || typeof json !== "object") return null;
+    const byPath = new Map();
+    for (const rule of rules) {
+      if (rule && typeof rule.path === "string") byPath.set(rule.path, rule);
     }
+    const map = {};
+    const stats = { leaves: 0, changed: 0 };
 
     function walk(node, path, depth) {
-      if (depth > maxDepth || stats.leaves >= maxLeaves || node == null) return node;
+      if (depth > MAX_DEPTH || stats.leaves >= MAX_LEAVES || node == null) return node;
       if (Array.isArray(node)) {
         return node.map((item, i) => walk(item, path + "[" + i + "]", depth + 1));
       }
       if (typeof node !== "object") {
         stats.leaves++;
-        if (typeof node === "number" && Number.isFinite(node)) {
-          const mocked = nextNumber(node);
+        const rule = byPath.get(path);
+        if (
+          rule &&
+          typeof rule.value === typeof node &&
+          rule.value === node &&
+          (typeof rule.token === "string" || typeof rule.token === "number")
+        ) {
           map[path] = node;
           stats.changed++;
-          stats.numbers++;
-          return mocked;
+          return rule.token;
         }
-        if (typeof node === "string") {
-          const normalized = normalizeText(node);
-          if (normalized.length > 0 && normalized.length <= MAX_STRING_LENGTH && !NOISE_VALUES.has(normalized.toLowerCase())) {
-            const mocked = nextPrefix() + "-" + node;
-            map[path] = node;
-            stats.changed++;
-            stats.strings++;
-            return mocked;
-          }
-        }
-        stats.ununiquifiable++;
         return node;
       }
       const out = {};
@@ -114,9 +158,9 @@
       return out;
     }
 
-    const mocked = walk(json, "", 0);
-    return { json: mocked, map, stats, state };
+    const result = walk(json, "", 0);
+    return stats.changed ? { json: result, map, stats } : null;
   }
 
-  return { createMockState, mockUniqueValues };
+  return { createMockState, createRule, isIdentifierPath, applyRules };
 });
