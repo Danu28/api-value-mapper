@@ -66,12 +66,16 @@
   const BLOCK_EVENTS = [
     "pointerdown",
     "pointerup",
+    "pointercancel",
     "mousedown",
     "mouseup",
     "click",
     "dblclick",
     "auxclick",
     "contextmenu",
+    "touchstart",
+    "touchend",
+    "touchcancel",
     "submit"
   ];
   const MATCH_TYPE_INFO = {
@@ -88,10 +92,16 @@
 
   /** @type {Array<any>} */
   const captures = [];
+  const captureById = new Map();
   let captureSeq = 0;
   let searchIndex = null;
   let searchDirty = true;
   let elementMatchCache = new WeakMap();
+  const recordContextCache = new Map();
+
+  function getCapture(id) {
+    return captureById.get(id) || null;
+  }
 
   function notifyBadge() {
     try {
@@ -133,10 +143,21 @@
     };
     capture.index = AVM.buildIndex(json);
 
+    const evicted = [];
     captures.push(capture);
-    while (captures.length > MAX_CAPTURES) captures.shift();
+    captureById.set(capture.id, capture);
+    while (captures.length > MAX_CAPTURES) {
+      const old = captures.shift();
+      captureById.delete(old.id);
+      evicted.push(old);
+    }
 
-    searchDirty = true;
+    if (evicted.length || searchDirty || !searchIndex) {
+      searchDirty = true;
+    } else {
+      AVM.appendToSearchIndex(searchIndex, capture);
+    }
+    recordContextCache.clear();
     elementMatchCache = new WeakMap();
     notifyBadge();
     if (inspectOn) {
@@ -194,8 +215,6 @@
   }
 
   function invalidateMatches() {
-    searchIndex = null;
-    searchDirty = true;
     elementMatchCache = new WeakMap();
     clearPendingHover();
     if (inspectOn) {
@@ -204,26 +223,57 @@
     }
   }
 
+  function collectExistingNumbers() {
+    const numbers = [];
+    const seen = new Set();
+    for (let i = captures.length - 1; i >= 0 && numbers.length < 6000; i--) {
+      const index = captures[i].index || (captures[i].index = AVM.buildIndex(captures[i].json));
+      for (const key of index.numeric.keys()) {
+        const num = Number(key);
+        if (Number.isFinite(num) && !seen.has(num)) {
+          seen.add(num);
+          numbers.push(num);
+          if (numbers.length >= 6000) break;
+        }
+      }
+    }
+    return numbers;
+  }
+
   function addMockRule(spec) {
     return new Promise((resolve) => {
       const requestId = ++ruleRequestSeq;
+      const finish = (result) => {
+        clearTimeout(timer);
+        window.removeEventListener("message", onMessage);
+        resolve(result);
+      };
       const onMessage = (event) => {
         if (event.source !== window) return;
         const data = event.data;
         if (!data || data.source !== SOURCE || data.kind !== "mockRuleResult" || data.requestId !== requestId) return;
-        window.removeEventListener("message", onMessage);
         if (data.ok && Array.isArray(data.rules)) {
           mockRules = data.rules;
           saveSession();
         }
-        resolve({ ok: !!data.ok, reason: data.reason || null, rule: data.rule || null, rules: mockRules });
+        finish({ ok: !!data.ok, reason: data.reason || null, rule: data.rule || null, rules: mockRules });
       };
+      const timer = setTimeout(() => {
+        finish({ ok: false, reason: "Page interceptor did not respond." });
+      }, 4000);
       window.addEventListener("message", onMessage);
       try {
-        window.postMessage({ source: SOURCE, kind: "createMockRule", spec, requestId }, "*");
+        window.postMessage(
+          {
+            source: SOURCE,
+            kind: "createMockRule",
+            spec: Object.assign({}, spec, { existingNumbers: collectExistingNumbers() }),
+            requestId
+          },
+          "*"
+        );
       } catch {
-        window.removeEventListener("message", onMessage);
-        resolve({ ok: false, reason: "Could not reach the page interceptor." });
+        finish({ ok: false, reason: "Could not reach the page interceptor." });
       }
     });
   }
@@ -242,7 +292,7 @@
   }
 
   function hashKey(text, context) {
-    const primary = AVM.normalizeText(text).toLowerCase().split(/[\s-]+/)[0] || "";
+    const primary = AVM.normalizeText(text).toLowerCase().slice(0, 600);
     const input = primary + "\u0000" + String(context || "").slice(0, 320);
     let hash = 2166136261;
     for (let i = 0; i < input.length; i++) {
@@ -296,7 +346,13 @@
   // ---------------------------------------------------------------------------
 
   function resolvePinnedMatch(pin, contextText, visibleText) {
-    const capture = captures.find((c) => c.id === pin.captureId);
+    const matchesIdentity = (capture) => {
+      if (!capture || capture.url !== pin.url) return false;
+      const value = AVM.getByPath(capture.json, pin.path);
+      return value != null && typeof value !== "object" && String(value) === String(pin.value);
+    };
+    const primary = getCapture(pin.captureId);
+    const capture = (primary && matchesIdentity(primary) ? primary : null) || captures.find(matchesIdentity);
     if (!capture) return null;
     const hit = AVM.findMatches(String(pin.value), AVM.createSearchIndex([capture]), {
       mode: "inspect",
@@ -304,6 +360,7 @@
     }).find((m) => m.path === pin.path);
     if (!hit) return null;
     const ranked = AVM.rankMatches([hit], { pageUrl: location.href, contextText, visibleText });
+    attachRecordContext(ranked);
     ranked[0].pageText = visibleText;
     ranked[0].pinned = true;
     return ranked[0];
@@ -357,6 +414,12 @@
     return PALETTE[(Number.isFinite(num) ? num : 0) % PALETTE.length];
   }
 
+
+  function matchTypeLabel(match) {
+    const info = MATCH_TYPE_INFO[match.matchType];
+    const label = info ? info.label : String(match.matchType || "unknown match");
+    return match.caseInsensitive ? label + " (case-insensitive)" : label;
+  }
 
   function formatValueDisplay(match) {
     if (match.valueType === "number") return String(match.value);
@@ -524,7 +587,7 @@ code, pre { font-family: var(--mono); }
   border: 0; background: var(--surface); padding: 3px 9px; border-radius: 999px;
   font-size: 11px; font-weight: 600; display: inline-flex; align-items: center; gap: 5px;
 }
-.banner-select:hover, .banner-marks:hover { background: var(--border); }
+.banner-text-select:hover, .banner-marks:hover { background: var(--border); }
 .banner-stop:hover { background: var(--border); }
 .banner-stop kbd {
   font: 600 10px/1 var(--mono); padding: 2px 4px; border-radius: 3px;
@@ -952,6 +1015,7 @@ code, pre { font-family: var(--mono); }
     for (const mutation of mutations) {
       const target = mutation.target;
       if (host && (target === host || host.contains(target))) continue;
+      elementMatchCache = new WeakMap();
       scheduleRescan(180);
       return;
     }
@@ -1107,7 +1171,7 @@ code, pre { font-family: var(--mono); }
       hideHover();
       return;
     }
-    const match = findMatchesForElement(target, textPart ? textPart.text : undefined).matches[0];
+    const match = findMatchesForElement(target, textPart && textPart.text ? textPart.text : undefined).matches[0];
     if (!match) {
       hideHover();
       return;
@@ -1116,7 +1180,7 @@ code, pre { font-family: var(--mono); }
     const color = colorForCapture(match.captureId);
     ui.hoverBox.style.setProperty("--c", color);
     ui.hoverBox.classList.add("marked");
-    positionHoverBox(textPart ? textPart.range.getBoundingClientRect() : target.getBoundingClientRect());
+    positionHoverBox(textPart && textPart.range ? textPart.range.getBoundingClientRect() : target.getBoundingClientRect());
 
     ui.ttDot.style.setProperty("--c", color);
     ui.ttMethod.textContent = match.method;
@@ -1126,13 +1190,12 @@ code, pre { font-family: var(--mono); }
     ui.ttStatus.textContent = String(match.status || "—");
     ui.ttStatus.className = "tt-status " + (match.status >= 400 || match.status === 0 ? "err" : "ok");
     ui.ttPath.textContent = match.path || "(root)";
-    ui.ttValue.textContent = "= " + formatValueDisplay(match);
     ui.ttMatchedText.textContent = "Page text: “" + truncate(match.pageText || match.matchedText, 100) + "”";
     const matchInfo = MATCH_TYPE_INFO[match.matchType];
     ui.ttMatch.textContent = matchInfo
-      ? matchInfo.label + " · " + matchInfo.explanation
+      ? matchTypeLabel(match) + " · " + matchInfo.explanation
       : String(match.matchType || "");
-    const hoverCapture = captures.find((c) => c.id === match.captureId);
+    const hoverCapture = getCapture(match.captureId);
     ui.ttValue.textContent = "= " + formatValueDisplay(match) + formatOriginalValue(match, hoverCapture);
     ui.ttScore.textContent = "Heuristic score " + match.score + "/100 · not a probability";
     const recordText = formatRecordContext(match);
@@ -1194,10 +1257,15 @@ code, pre { font-family: var(--mono); }
   function blockEvent(event) {
     if (!inspectOn) return;
     const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+    if (event.type === "mouseup" || event.type === "pointercancel" || event.type === "touchend" || event.type === "touchcancel") {
+      if (selectionDragOn) selectionDragOn = false;
+    }
     if (host && path.includes(host)) return;
 
-    const pointerBoundary = event.type === "pointerdown" || event.type === "pointerup";
-    if (manualTextSelectOn && (pointerBoundary || event.type === "mousedown" || event.type === "mouseup")) {
+    const passiveBoundary =
+      event.type === "pointerdown" || event.type === "pointerup" ||
+      event.type === "touchstart" || event.type === "touchend";
+    if (manualTextSelectOn && (passiveBoundary || event.type === "mousedown" || event.type === "mouseup")) {
       if (event.type === "mousedown") {
         selectionDragOn = true;
         clearPendingHover();
@@ -1209,11 +1277,13 @@ code, pre { font-family: var(--mono); }
       event.stopImmediatePropagation();
       return;
     }
-    if (pointerBoundary) return;
 
-    event.preventDefault();
     event.stopPropagation();
     event.stopImmediatePropagation();
+    // Avoid preventDefault on pointer/touch boundaries: it would suppress the
+    // compatibility mouse/click events Select mode relies on for inspection.
+    if (passiveBoundary) return;
+    event.preventDefault();
 
     if (event.type === "click") {
       const selection = window.getSelection();
@@ -1253,15 +1323,17 @@ code, pre { font-family: var(--mono); }
 
   function attachRecordContext(matches) {
     if (!matches || !matches.length || !AVM.recordContext) return matches;
-    const captureById = new Map();
     for (const match of matches) {
-      if (captureById.has(match.captureId)) continue;
-      const capture = captures.find((c) => c.id === match.captureId);
-      if (capture) captureById.set(match.captureId, capture);
-    }
-    for (const match of matches) {
-      const capture = captureById.get(match.captureId);
-      match.recordContext = capture ? AVM.recordContext(capture.json, match.path) : [];
+      const key = match.captureId + "\u0000" + match.path;
+      if (recordContextCache.has(key)) {
+        match.recordContext = recordContextCache.get(key);
+        continue;
+      }
+      const capture = getCapture(match.captureId);
+      const context = capture ? AVM.recordContext(capture.json, match.path) : [];
+      if (recordContextCache.size >= 2000) recordContextCache.clear();
+      recordContextCache.set(key, context);
+      match.recordContext = context;
     }
     return matches;
   }
@@ -1383,11 +1455,12 @@ code, pre { font-family: var(--mono); }
 
   function findMatchesForElement(el, textOverride, mode) {
     const texts = textOverride === undefined ? collectElementTexts(el) : [textOverride];
-    const contextText = collectElementContext(el);
     const matchMode = mode || "inspect";
-    const pinKey = hashKey(texts[0], contextText);
     const cached = elementMatchCache.get(el);
-    if (cached && cached.mode === matchMode && cached.contextText === contextText && sameTextList(cached.texts, texts)) {
+    const useCached = cached && cached.mode === matchMode && sameTextList(cached.texts, texts);
+    const contextText = useCached ? cached.contextText : collectElementContext(el);
+    const pinKey = useCached ? cached.pinKey : hashKey(texts[0], contextText);
+    if (useCached) {
       if (matchMode === "inspect") {
         const pin = pins.get(pinKey);
         if (pin) {
@@ -1399,7 +1472,7 @@ code, pre { font-family: var(--mono); }
     }
     const matches = computeMatches(texts, contextText, matchMode);
     const result = { texts, matches, pinKey };
-    elementMatchCache.set(el, { contextText, texts, result, mode: matchMode });
+    elementMatchCache.set(el, { contextText, texts, result, mode: matchMode, pinKey });
     if (matchMode === "inspect") {
       const pin = pins.get(pinKey);
       if (pin) {
@@ -1422,7 +1495,7 @@ code, pre { font-family: var(--mono); }
     if (!inspectOn || !ui) return;
     clearPendingHover();
     const textPart = Number.isFinite(x) && Number.isFinite(y) ? textPartAtPoint(el, x, y) : null;
-    const result = findMatchesForElement(el, textPart ? textPart.text : undefined);
+    const result = findMatchesForElement(el, textPart && textPart.text ? textPart.text : undefined);
     renderDrawer({ texts: result.texts, matches: result.matches, total: result.matches.length, pinKey: result.pinKey, pinned: result.pinned });
   }
 
@@ -1512,7 +1585,7 @@ code, pre { font-family: var(--mono); }
       explanation: "The page text matched this API value."
     };
     const reason = h("div", "m-match");
-    reason.append(h("span", "m-reason", matchInfo.label), h("span", "m-explanation", matchInfo.explanation));
+    reason.append(h("span", "m-reason", matchTypeLabel(match)), h("span", "m-explanation", matchInfo.explanation));
     card.append(reason);
 
     const score = h("div", "m-score");
@@ -1603,7 +1676,7 @@ code, pre { font-family: var(--mono); }
       mockBtn.disabled = !mockable || existingRule;
       mockBtn.title = "Tag only this leaf in future responses (changes page data; reload to apply)";
       mockBtn.addEventListener("click", async () => {
-        const created = await addMockRule({ url: capture.url, path: match.path, value: original, existingNumbers: capture.json });
+        const created = await addMockRule({ url: capture.url, path: match.path, value: original });
         updateBanner();
         renderDrawer({
           ...info,
@@ -1885,7 +1958,7 @@ code, pre { font-family: var(--mono); }
       }
       const list = h("div", "d-matches");
       for (const match of info.matches.slice(0, DRAWER_MATCH_LIMIT)) {
-        const capture = captures.find((c) => c.id === match.captureId);
+        const capture = getCapture(match.captureId);
         if (!capture) continue;
         list.append(renderMatchCard(match, capture, list.children.length + 1, info.total, info));
       }
@@ -1983,6 +2056,8 @@ code, pre { font-family: var(--mono); }
 
   function clearAllCaptures() {
     captures.length = 0;
+    captureById.clear();
+    recordContextCache.clear();
     searchIndex = null;
     searchDirty = true;
     elementMatchCache = new WeakMap();
@@ -2033,7 +2108,7 @@ code, pre { font-family: var(--mono); }
         return true;
       } else if (message.type === "avm:pin") {
         const pinKey = lastDrawerInfo && lastDrawerInfo.pinKey;
-        const capture = captures.find((c) => c.id === message.captureId);
+        const capture = getCapture(message.captureId);
         if (!pinKey || !capture || typeof message.path !== "string") {
           sendResponse({ ok: false, reason: "Inspect an ambiguous value first, then pin one of its candidates." });
           return;

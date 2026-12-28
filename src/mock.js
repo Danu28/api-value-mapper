@@ -32,13 +32,20 @@
   }
 
   function lastKey(path) {
-    const parts = String(path || "").split(".");
-    for (let i = parts.length - 1; i >= 0; i--) {
-      const bracket = parts[i].indexOf("[");
-      const key = bracket >= 0 ? parts[i].slice(0, bracket) : parts[i];
-      if (key) return key.replace(/^\["|"\]$/g, "");
+    const src = String(path || "");
+    if (src.endsWith("]")) {
+      const open = src.lastIndexOf("[");
+      if (open >= 0) {
+        const raw = src.slice(open + 1, -1);
+        try {
+          return String(JSON.parse(raw));
+        } catch {
+          return raw.replace(/^"|"$/g, "");
+        }
+      }
     }
-    return "";
+    const dot = src.lastIndexOf(".");
+    return dot >= 0 ? src.slice(dot + 1) : src;
   }
 
   function isIdentifierPath(path) {

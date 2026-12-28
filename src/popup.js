@@ -185,7 +185,7 @@
       state.ruleCount,
       state.pinCount,
       state.busy,
-      state.captures.map((c) => [c.id, c.status, c.valueCount])
+      state.captures.map((c) => [c.id, c.url, c.method, c.status, c.valueCount, c.operationName, c.durationMs, c.time])
     ]);
     if (force || signature !== lastSignature) {
       lastSignature = signature;

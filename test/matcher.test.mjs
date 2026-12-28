@@ -378,6 +378,41 @@ test("createRule + applyRules tag only targeted leaves and protect identifier ke
   assert.equal(AVM_MOCK.applyRules(json, { url: "http://127.0.0.1/api/other", rules: [owner.rule] }), null);
 });
 
+test("splitPath handles closing brackets inside quoted keys", () => {
+  const json = { "a]b": { "x.y": "Maya Chen" } };
+  const flat = AVM.flattenJson(json);
+  assert.equal(flat[0].path, '["a]b"]["x.y"]');
+  assert.deepEqual(AVM.splitPath(flat[0].path), ["a]b", "x.y"]);
+  assert.equal(AVM.getByPath(json, flat[0].path), "Maya Chen");
+  assert.equal(AVM.parentPath(flat[0].path), '["a]b"]');
+});
+
+test("numeric mock tokens avoid numbers across multiple captured responses", () => {
+  const state = AVM_MOCK.createMockState();
+  const first = AVM_MOCK.createRule({
+    url: "http://127.0.0.1/api/one",
+    path: "record.total",
+    value: 1249.5,
+    existingNumbers: [{ record: { total: 1249.5, other: 1249.51 } }]
+  }, state);
+  assert.equal(first.ok, true);
+  assert.notEqual(first.rule.token, 1249.51);
+});
+
+test("appendToSearchIndex matches createSearchIndex incrementally", () => {
+  const capA = capture("c1", { record: { owner: "Maya Chen", total: 1249.5 } });
+  const capB = capture("c2", { record: { owner: "Liam Okafor", total: 89.99 } });
+  const combined = AVM.createSearchIndex([capA, capB]);
+  const incremental = AVM.appendToSearchIndex(AVM.createSearchIndex([]), capA);
+  AVM.appendToSearchIndex(incremental, capB);
+  for (const field of ["exact", "lower", "numeric", "words"]) {
+    assert.deepEqual([...incremental[field].keys()].sort(), [...combined[field].keys()].sort());
+    assert.equal(incremental[field].size, combined[field].size);
+  }
+  assert.equal(AVM.findMatches("Maya Chen", incremental).length, 1);
+  assert.equal(AVM.findMatches("89.99", incremental)[0].captureId, "c2");
+});
+
 test("targeted rules produce a 1-of-1 exact match with other duplicates intact", () => {
   const url = "http://127.0.0.1/api/orders";
   const state = AVM_MOCK.createMockState();

@@ -187,7 +187,16 @@
       }
       if (ch === "[") {
         flush();
-        const close = src.indexOf("]", i + 1);
+        let close = -1;
+        if (src[i + 1] === '"' || src[i + 1] === "'") {
+          const quote = src[i + 1];
+          for (let j = i + 2; j < src.length; j++) {
+            if (src[j] === "\\") { j++; continue; }
+            if (src[j] === quote && src[j + 1] === "]") { close = j + 1; break; }
+          }
+        } else {
+          close = src.indexOf("]", i + 1);
+        }
         if (close === -1) {
           out.push(src.slice(i + 1));
           break;
@@ -457,12 +466,8 @@
     return { exact, lower, numeric, words, valueCount, leafCount: leaves.length };
   }
 
-  function createSearchIndex(captures) {
-    const exact = new Map();
-    const lower = new Map();
-    const numeric = new Map();
-    const words = new Map();
-
+  function appendToSearchIndex(searchIndex, capture) {
+    const index = capture.index || (capture.index = buildIndex(capture.json));
     const addHits = (target, source) => {
       for (const [key, entries] of source) {
         for (const entry of entries) {
@@ -475,17 +480,17 @@
         }
       }
     };
+    addHits(searchIndex.exact, index.exact);
+    addHits(searchIndex.lower, index.lower);
+    addHits(searchIndex.numeric, index.numeric);
+    addHits(searchIndex.words, index.words);
+    return searchIndex;
+  }
 
-    let capture;
-    for (capture of captures) {
-      const index = capture.index || (capture.index = buildIndex(capture.json));
-      addHits(exact, index.exact);
-      addHits(lower, index.lower);
-      addHits(numeric, index.numeric);
-      addHits(words, index.words);
-    }
-
-    return { exact, lower, numeric, words };
+  function createSearchIndex(captures) {
+    const searchIndex = { exact: new Map(), lower: new Map(), numeric: new Map(), words: new Map() };
+    for (const capture of captures) appendToSearchIndex(searchIndex, capture);
+    return searchIndex;
   }
 
   function isAllowedValue(value, type, mode) {
@@ -539,6 +544,7 @@
         value: hit.value,
         valueType: hit.type,
         matchType,
+        caseInsensitive: !!hit.caseInsensitive,
         matchedText,
         tier,
         _valueLength: valueLength
@@ -571,7 +577,7 @@
           const lowerHits = searchIndex.lower.get(lowerCandidate);
           if (lowerHits) {
             for (const hit of lowerHits) {
-              if (record(hit, caseType, candidate)) recorded++;
+              if (record(Object.assign({}, hit, { caseInsensitive: true }), caseType, candidate)) recorded++;
             }
           }
         }
@@ -654,6 +660,7 @@
     flattenJson,
     buildIndex,
     createSearchIndex,
+    appendToSearchIndex,
     findMatches,
     rankMatches,
     canonicalNumber,

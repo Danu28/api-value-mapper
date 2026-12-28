@@ -15,6 +15,7 @@
   const MAX_REQUEST_BODY_CHARS = 20 * 1024;
   let mockRules = [];
   let mockState = null;
+  const xhrMeta = new WeakMap();
 
   function setMockRules(rules) {
     mockRules = Array.isArray(rules)
@@ -86,13 +87,7 @@
       const parsed = parseJsonObject(text);
       if (!parsed) return res;
       const mocked = applyRulesToJson(parsed, meta);
-      if (!mocked) {
-        captureFetchResponse(meta, res);
-        return res;
-      }
-      const mockedText = JSON.stringify(mocked.json);
-      const headers = new Headers(res.headers);
-      headers.delete("content-length");
+      const responseText = mocked ? JSON.stringify(mocked.json) : text;
       postCapture({
         method: meta.method,
         url: meta.url,
@@ -101,12 +96,15 @@
         contentType,
         requestBody: meta.requestBody,
         operationName: meta.operationName,
-        responseText: mockedText,
-        mockMap: mocked.map,
+        responseText,
+        mockMap: mocked ? mocked.map : null,
         time: Date.now(),
         durationMs: Math.round(performance.now() - meta.start)
       });
-      return new Response(mockedText, { status: res.status, statusText: res.statusText, headers });
+      if (!mocked) return res;
+      const headers = new Headers(res.headers);
+      headers.delete("content-length");
+      return new Response(responseText, { status: res.status, statusText: res.statusText, headers });
     } catch {
       return res;
     }
@@ -145,7 +143,8 @@
       }
       return result;
     }
-    if (textDesc && textDesc.get) {
+    const initialResponseType = xhr.responseType;
+    if ((initialResponseType === "" || initialResponseType === "text") && textDesc && textDesc.get) {
       Object.defineProperty(xhr, "responseText", {
         configurable: true,
         get() {
@@ -411,7 +410,7 @@
   xhrProto.open = function apiValueMapperOpen(method, url) {
     try {
       const fullUrl = safeUrl(url);
-      this.__avmMeta = fullUrl
+      xhrMeta.set(this, fullUrl
         ? {
             url: fullUrl,
             method: String(method || "GET").toUpperCase(),
@@ -419,16 +418,17 @@
             operationName: null,
             start: 0
           }
-        : null;
+        : null);
     } catch {
-      this.__avmMeta = null;
+      xhrMeta.set(this, null);
     }
     return originalOpen.apply(this, arguments);
   };
 
   xhrProto.send = function apiValueMapperSend(body) {
     try {
-      const meta = this.__avmMeta;
+      const meta = xhrMeta.get(this);
+      xhrMeta.delete(this);
       if (meta) {
         if (typeof body === "string") {
           const requestBody = body.slice(0, MAX_REQUEST_BODY_CHARS);
