@@ -378,6 +378,100 @@ test("createRule + applyRules tag only targeted leaves and protect identifier ke
   assert.equal(AVM_MOCK.applyRules(json, { url: "http://127.0.0.1/api/other", rules: [owner.rule] }), null);
 });
 
+test("numeric mock sentinels skip existing values and give a 1-of-1 exact candidate", () => {
+  const url = "http://127.0.0.1/api/counts";
+  const responses = [
+    { record: { value: 3 } },
+    { record: { value: 14 } },
+    { record: { value: 10921 } }
+  ];
+  const created = AVM_MOCK.createRule({
+    url,
+    path: "record.value",
+    value: 3,
+    existingNumbers: responses
+  });
+  assert.equal(created.ok, true);
+  assert.equal(created.rule.token, 10922);
+  assert.equal(Number.isInteger(created.rule.token), true);
+  assert.equal(Number.isFinite(created.rule.token), true);
+
+  const mocked = AVM_MOCK.applyRules(responses[0], { url, rules: [created.rule] });
+  assert.equal(mocked.json.record.value, 10922);
+  const matches = search([
+    capture("mocked", mocked.json, { url }),
+    capture("other", responses[1], { url }),
+    capture("collision", responses[2], { url })
+  ], String(created.rule.token));
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].captureId, "mocked");
+});
+
+test("fractional mock sentinels stay finite and skip existing fractional values", () => {
+  const url = "http://127.0.0.1/api/measurements";
+  const created = AVM_MOCK.createRule({
+    url,
+    path: "measurement.value",
+    value: 3.5,
+    existingNumbers: [{ value: 3.5 }, { value: 10921.01 }]
+  });
+  assert.equal(created.ok, true);
+  assert.equal(created.rule.token, 10921.02);
+  assert.equal(typeof created.rule.token, "number");
+  assert.equal(Number.isFinite(created.rule.token), true);
+});
+
+test("numeric sentinel generation fails safely when its search range is exhausted", () => {
+  const state = AVM_MOCK.createMockState();
+  for (let value = 10921; value < 20921; value++) state.usedNumbers.add(value);
+  const unavailable = AVM_MOCK.createRule({ url: "http://127.0.0.1/api/counts", path: "value", value: 3 }, state);
+  assert.equal(unavailable.ok, false);
+  assert.match(unavailable.reason, /unique finite numeric mock value/);
+});
+
+test("applyRules preserves __proto__ JSON keys and rejects type-invalid tokens", () => {
+  const url = "http://127.0.0.1/api/special";
+  const json = JSON.parse('{"__proto__":3,"name":"Maya"}');
+  const result = AVM_MOCK.applyRules(json, {
+    url,
+    rules: [{ url, path: "__proto__", value: 3, token: 4 }]
+  });
+  assert.ok(result);
+  const roundTrip = JSON.parse(JSON.stringify(result.json));
+  assert.equal(Object.prototype.hasOwnProperty.call(roundTrip, "__proto__"), true);
+  assert.equal(roundTrip["__proto__"], 4);
+  assert.equal(Object.prototype.hasOwnProperty.call(result.map, "__proto__"), true);
+  assert.equal(result.map["__proto__"], 3);
+
+  for (const token of ["4", 3.01, Infinity]) {
+    assert.equal(
+      AVM_MOCK.applyRules({ value: 3 }, { url, rules: [{ url, path: "value", value: 3, token }] }),
+      null
+    );
+  }
+});
+
+test("numeric match mocking preserves the original JSON number type", () => {
+  const url = "https://instantink.hpconnected.com/api/landing_page/v1/settings?locale=us%2Fen&page_name=v2";
+  const json = { campaigns: { value: 3 } };
+  const cap = capture("c1", json, { url });
+  const match = search([cap], "3")[0];
+
+  assert.equal(match.path, "campaigns.value");
+  assert.equal(match.value, "3");
+  assert.equal(match.valueType, "number");
+
+  const original = AVM.originalValueForMatch(match, cap.json, cap.mockMap);
+  assert.equal(original, 3);
+  const created = AVM_MOCK.createRule({ url, path: match.path, value: original });
+  assert.equal(created.ok, true);
+
+  const mocked = AVM_MOCK.applyRules(json, { url, rules: [created.rule] });
+  assert.ok(mocked);
+  assert.equal(mocked.json.campaigns.value, created.rule.token);
+  assert.equal(typeof mocked.json.campaigns.value, "number");
+});
+
 test("splitPath handles closing brackets inside quoted keys", () => {
   const json = { "a]b": { "x.y": "Maya Chen" } };
   const flat = AVM.flattenJson(json);

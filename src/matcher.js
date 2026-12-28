@@ -654,8 +654,15 @@
     });
   }
 
+  function originalValueForMatch(match, json, mockMap) {
+    if (!match || typeof match.path !== "string") return undefined;
+    if (mockMap && Object.prototype.hasOwnProperty.call(mockMap, match.path)) return mockMap[match.path];
+    return getByPath(json, match.path);
+  }
+
   return {
     normalizeText,
+    originalValueForMatch,
     stripEdgePunctuation,
     flattenJson,
     buildIndex,

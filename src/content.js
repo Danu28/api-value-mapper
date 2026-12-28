@@ -282,8 +282,7 @@
 
   function mockSpecForMatch(match, capture) {
     if (!match || !capture) return null;
-    const map = capture.mockMap;
-    const original = map && Object.prototype.hasOwnProperty.call(map, match.path) ? map[match.path] : match.value;
+    const original = AVM.originalValueForMatch(match, capture.json, capture.mockMap);
     if (typeof original !== "string" && !(typeof original === "number" && Number.isFinite(original))) return null;
     return { url: capture.url, path: match.path, value: original };
   }

@@ -13,6 +13,7 @@
   const MAX_LEAVES = 6000;
   const MAX_DEPTH = 12;
   const MAX_STRING_LENGTH = 300;
+  const MOCK_NUMBER_BASE = 10921;
   const NOISE_VALUES = new Set(["true", "false", "null", "undefined", "nan", "n/a", "na", "none"]);
   const IDENTIFIER_WORD = /(?:^|[._\-])(?:id|ids|key|token|secret|url|uri|href|slug|sku|code|hash|guid|uuid|auth|session)(?:$|[._\-])/i;
   const IDENTIFIER_CAMEL = /[a-z](?:Id|Ids|Key|Token|Url|Uri|Href|Slug|Sku|Code|Hash|Guid|Uuid|Secret|Auth|Session)$/;
@@ -116,20 +117,31 @@
       collectNumbers(rule.existingNumbers, extra, 0);
       for (const number of extra) mockState.usedNumbers.add(number);
     }
+    const isInteger = Number.isInteger(value);
     const decimals = String(value).split(".")[1];
     const precision = Math.max(decimals ? decimals.length : 0, 2);
     const step = Math.pow(10, -precision);
+    mockState.usedNumbers.add(value);
     let token;
-    do {
-      token = Number((value + ++mockState.numberSeq * step).toFixed(precision));
-    } while (mockState.usedNumbers.has(token));
+    for (let attempts = 0; attempts < 10000; attempts++) {
+      const sequence = ++mockState.numberSeq;
+      const candidate = isInteger
+        ? MOCK_NUMBER_BASE + sequence - 1
+        : Number((MOCK_NUMBER_BASE + sequence * step).toFixed(precision));
+      if (!Number.isFinite(candidate) || candidate === value || mockState.usedNumbers.has(candidate)) continue;
+      token = candidate;
+      break;
+    }
+    if (token === undefined) {
+      return { ok: false, reason: "Could not generate a unique finite numeric mock value." };
+    }
     mockState.usedNumbers.add(token);
     return { ok: true, rule: { url, path, value, token } };
   }
 
   function applyRules(json, options) {
     const opts = options || {};
-    const rules = (opts.rules || []).filter((rule) => rule.url === opts.url);
+    const rules = (Array.isArray(opts.rules) ? opts.rules : []).filter((rule) => rule && rule.url === opts.url);
     if (!rules.length || !json || typeof json !== "object") return null;
     const byPath = new Map();
     for (const rule of rules) {
@@ -152,13 +164,14 @@
       if (typeof node !== "object") {
         stats.leaves++;
         const rule = byPath.get(path) && byPath.get(path).get(node);
-        if (
+        const tokenIsValid =
           rule &&
-          typeof rule.value === typeof node &&
-          rule.value === node &&
-          (typeof rule.token === "string" || typeof rule.token === "number")
-        ) {
-          map[path] = node;
+          typeof rule.token === typeof node &&
+          rule.token !== node &&
+          (typeof node === "string" ||
+            (typeof node === "number" && Number.isFinite(rule.token) && (!Number.isInteger(node) || Number.isInteger(rule.token))));
+        if (rule && typeof rule.value === typeof node && rule.value === node && tokenIsValid) {
+          Object.defineProperty(map, path, { value: node, enumerable: true, configurable: true, writable: true });
           stats.changed++;
           return rule.token;
         }
@@ -166,7 +179,12 @@
       }
       const out = {};
       for (const key of Object.keys(node)) {
-        out[key] = walk(node[key], joinPath(path, key), depth + 1);
+        Object.defineProperty(out, key, {
+          value: walk(node[key], joinPath(path, key), depth + 1),
+          enumerable: true,
+          configurable: true,
+          writable: true
+        });
       }
       return out;
     }
