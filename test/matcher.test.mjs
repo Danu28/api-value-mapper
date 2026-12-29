@@ -179,7 +179,7 @@ test("same capture and path is deduplicated, keeping the strongest match type", 
 test("groupMatchesBySource collapses repeated captures while preserving distinct values", () => {
   const url = "https://shop.example.test/api/profile";
   const grouped = AVM.groupMatchesBySource([
-    { captureId: "newest", method: "GET", url, path: "user.name", value: "Maya Chen", valueType: "string", score: 90 },
+    { captureId: "newest", method: "GET", url, path: "user.name", value: "Maya Chen", valueType: "string", score: 90, observationCount: 2 },
     { captureId: "older", method: "GET", url, path: "user.name", value: "Maya Chen", valueType: "string", score: 80 },
     { captureId: "variant", method: "GET", url, path: "user.name", value: "Maya Chen Jr", valueType: "string", score: 70 },
     { captureId: "post", method: "POST", url, path: "user.name", value: "Maya Chen", valueType: "string", score: 60 }
@@ -187,7 +187,7 @@ test("groupMatchesBySource collapses repeated captures while preserving distinct
 
   assert.equal(grouped.length, 2);
   assert.equal(grouped[0].captureId, "newest");
-  assert.equal(grouped[0].sourceCaptureCount, 3);
+  assert.equal(grouped[0].sourceCaptureCount, 4);
   assert.deepEqual(grouped[0].sourceValueVariants, [
     { value: "Maya Chen", valueType: "string", count: 2 },
     { value: "Maya Chen Jr", valueType: "string", count: 1 }

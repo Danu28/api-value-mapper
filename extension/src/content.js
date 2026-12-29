@@ -93,6 +93,7 @@
   /** @type {Array<any>} */
   const captures = [];
   const captureById = new Map();
+  const captureByRequestKey = new Map();
   let captureSeq = 0;
   let searchIndex = null;
   let searchDirty = true;
@@ -109,9 +110,15 @@
     return captureById.get(id) || null;
   }
 
+  function responseCount() {
+    let count = 0;
+    for (const capture of captures) count += capture.observationCount || 1;
+    return count;
+  }
+
   function notifyBadge() {
     try {
-      const result = chrome.runtime.sendMessage({ type: "avm:badge", count: captures.length });
+      const result = chrome.runtime.sendMessage({ type: "avm:badge", count: responseCount() });
       if (result && typeof result.catch === "function") result.catch(() => {});
     } catch {
       /* extension context may be invalidated after an update */
@@ -126,6 +133,24 @@
       return;
     }
     ingestCaptureNow(raw);
+  }
+
+  function sameJson(left, right) {
+    const pending = [[left, right]];
+    while (pending.length) {
+      const [a, b] = pending.pop();
+      if (a === b) continue;
+      if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+      if (Array.isArray(a) !== Array.isArray(b)) return false;
+      const keysA = Object.keys(a);
+      const keysB = Object.keys(b);
+      if (keysA.length !== keysB.length) return false;
+      for (const key of keysA) {
+        if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+        pending.push([a[key], b[key]]);
+      }
+    }
+    return true;
   }
 
   function ingestCaptureNow(raw) {
@@ -152,39 +177,89 @@
     observedDomains.add(domain);
     if (captureDomains && !captureDomains.has(domain)) return;
 
-    const capture = {
-      id: "c" + ++captureSeq,
-      method: String(raw.method || "GET").toUpperCase(),
-      url,
-      domain,
-      status: Number(raw.status) || 0,
-      statusText: typeof raw.statusText === "string" ? raw.statusText : "",
-      time: Number(raw.time) || Date.now(),
-      durationMs: Number.isFinite(raw.durationMs) ? Math.round(raw.durationMs) : null,
-      operationName: typeof raw.operationName === "string" && raw.operationName ? raw.operationName : null,
-      requestBody: typeof raw.requestBody === "string" ? raw.requestBody : null,
-      json,
-      mockMap: raw.mockMap && typeof raw.mockMap === "object" ? raw.mockMap : null,
-      index: null
-    };
-    capture.index = AVM.buildIndex(json);
+    const method = String(raw.method || "GET").toUpperCase();
+    const requestKey = raw.requestIdentityComplete === true
+      ? JSON.stringify([method, url, typeof raw.requestBody === "string" ? raw.requestBody : null])
+      : null;
+    const previous = requestKey ? captureByRequestKey.get(requestKey) : null;
+    const requestSequence = Number.isSafeInteger(raw.requestSequence) ? raw.requestSequence : null;
+    const time = Number(raw.time) || Date.now();
+    let responseChanged = false;
 
-    const evicted = [];
-    captures.push(capture);
-    captureById.set(capture.id, capture);
-    while (captures.length > MAX_CAPTURES) {
-      const old = captures.shift();
-      captureById.delete(old.id);
-      evicted.push(old);
-    }
-
-    if (evicted.length || searchDirty || !searchIndex) {
-      searchDirty = true;
+    if (previous) {
+      previous.observationCount++;
+      const isLatestRequest = requestSequence == null || previous.requestSequence == null || requestSequence >= previous.requestSequence;
+      if (isLatestRequest) {
+        const unchanged = sameJson(previous.json, json);
+        responseChanged = !unchanged;
+        Object.assign(previous, {
+          status: Number(raw.status) || 0,
+          statusText: typeof raw.statusText === "string" ? raw.statusText : "",
+          time,
+          durationMs: Number.isFinite(raw.durationMs) ? Math.round(raw.durationMs) : null,
+          operationName: typeof raw.operationName === "string" && raw.operationName ? raw.operationName : null,
+          requestBody: typeof raw.requestBody === "string" ? raw.requestBody : null,
+          requestSequence: requestSequence == null ? previous.requestSequence : requestSequence,
+          snapshotObservationCount: unchanged ? previous.snapshotObservationCount + 1 : 1,
+          json: unchanged ? previous.json : json,
+          mockMap: raw.mockMap && typeof raw.mockMap === "object" ? raw.mockMap : null,
+          index: unchanged ? previous.index : AVM.buildIndex(json)
+        });
+        if (responseChanged) searchDirty = true;
+        const index = captures.indexOf(previous);
+        if (index !== captures.length - 1) {
+          captures.splice(index, 1);
+          captures.push(previous);
+        }
+      }
     } else {
-      AVM.appendToSearchIndex(searchIndex, capture);
+      const capture = {
+        id: "c" + ++captureSeq,
+        requestKey,
+        requestSequence,
+        observationCount: 1,
+        snapshotObservationCount: 1,
+        method,
+        url,
+        domain,
+        status: Number(raw.status) || 0,
+        statusText: typeof raw.statusText === "string" ? raw.statusText : "",
+        time,
+        durationMs: Number.isFinite(raw.durationMs) ? Math.round(raw.durationMs) : null,
+        operationName: typeof raw.operationName === "string" && raw.operationName ? raw.operationName : null,
+        requestBody: typeof raw.requestBody === "string" ? raw.requestBody : null,
+        json,
+        mockMap: raw.mockMap && typeof raw.mockMap === "object" ? raw.mockMap : null,
+        index: null
+      };
+      capture.index = AVM.buildIndex(json);
+      captures.push(capture);
+      captureById.set(capture.id, capture);
+      if (requestKey) captureByRequestKey.set(requestKey, capture);
+
+      let evicted = false;
+      while (captures.length > MAX_CAPTURES) {
+        const old = captures.shift();
+        captureById.delete(old.id);
+        if (old.requestKey && captureByRequestKey.get(old.requestKey) === old) {
+          captureByRequestKey.delete(old.requestKey);
+        }
+        evicted = true;
+      }
+
+      if (evicted || searchDirty || !searchIndex) {
+        searchDirty = true;
+      } else {
+        AVM.appendToSearchIndex(searchIndex, capture);
+      }
     }
+
     recordContextCache.clear();
     elementMatchCache = new WeakMap();
+    if (responseChanged && inspectOn) {
+      lastDrawerInfo = null;
+      if (ui && ui.drawer) ui.drawer.hidden = true;
+    }
     notifyBadge();
     if (inspectOn) {
       clearPendingHover();
@@ -238,7 +313,11 @@
       if (removedCaptures) {
         captures.splice(0, captures.length, ...retained);
         captureById.clear();
-        for (const capture of captures) captureById.set(capture.id, capture);
+        captureByRequestKey.clear();
+        for (const capture of captures) {
+          captureById.set(capture.id, capture);
+          if (capture.requestKey) captureByRequestKey.set(capture.requestKey, capture);
+        }
         recordContextCache.clear();
         searchIndex = null;
         searchDirty = true;
@@ -1777,16 +1856,16 @@ code, pre { font-family: var(--mono); }
         formatValueDisplay(variant) + (variant.count > 1 ? " ×" + variant.count : "")
       );
       const omittedValues = Math.max(0, variants.length - visibleVariants.length);
-      const countLabel = variants.length === 1 ? "distinct value" : "distinct values";
+      const countLabel = variants.length === 1 ? "current value" : "current values";
       const sourceDetails = h("details", "m-source-variants");
       const summaryText =
-        "Same source · " + match.sourceCaptureCount + " captures · " + variants.length + " " + countLabel +
+        "Same source · " + match.sourceCaptureCount + " responses observed · " + variants.length + " " + countLabel +
         (visibleVariants.length ? ": " + visibleVariants.join(" · ") : "") +
         (omittedValues ? " · +" + omittedValues + " more" : "");
       sourceDetails.append(h("summary", null, summaryText));
       const variantList = h("div", "m-source-variant-list");
       for (const variant of variants) {
-        const count = variant.count + (variant.count === 1 ? " capture" : " captures");
+        const count = variant.count + (variant.count === 1 ? " latest snapshot" : " latest snapshots");
         variantList.append(h("div", "m-source-variant", formatValueDisplay(variant) + " · " + count));
       }
       sourceDetails.append(variantList);
@@ -2270,6 +2349,7 @@ code, pre { font-family: var(--mono); }
   function clearAllCaptures() {
     captures.length = 0;
     captureById.clear();
+    captureByRequestKey.clear();
     recordContextCache.clear();
     searchIndex = null;
     searchDirty = true;
@@ -2288,6 +2368,7 @@ code, pre { font-family: var(--mono); }
     return {
       ok: true,
       inspectEnabled: inspectOn,
+      responseCount: responseCount(),
 
       mockRules: mockRules.map((r) => ({ url: r.url, path: r.path, value: r.value, token: r.token })),
       pins: Array.from(pins.values()),
@@ -2301,6 +2382,8 @@ code, pre { font-family: var(--mono); }
         time: capture.time,
         durationMs: capture.durationMs,
         operationName: capture.operationName,
+        observationCount: capture.observationCount,
+        snapshotObservationCount: capture.snapshotObservationCount,
         valueCount: capture.index ? capture.index.valueCount : 0
       }))
     };

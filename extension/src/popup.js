@@ -28,6 +28,7 @@
     ruleCount: 0,
     pinCount: 0,
     captures: [],
+    responseCount: 0,
     domains: [],
     captureDomains: null,
     error: null,
@@ -80,6 +81,7 @@
 
     const meta = h("div", "cap-meta");
     meta.append(h("span", null, capture.valueCount + (capture.valueCount === 1 ? " value" : " values")));
+    if (capture.observationCount > 1) meta.append(h("span", null, capture.observationCount + " responses observed"));
     if (capture.operationName) meta.append(h("span", "cap-op", "GraphQL · " + capture.operationName));
     if (capture.durationMs != null) meta.append(h("span", null, capture.durationMs + " ms"));
     meta.append(h("span", null, formatClock(capture.time)));
@@ -140,10 +142,10 @@
 
     let totalValues = 0;
     for (const capture of captures) totalValues += capture.valueCount || 0;
-    els.statCaptures.textContent = String(captures.length);
+    els.statCaptures.textContent = String(state.responseCount);
     els.statValues.textContent = String(totalValues);
 
-    const ordered = captures.slice().reverse();
+    const ordered = captures.slice().sort((a, b) => (b.time || 0) - (a.time || 0));
     els.listHead.hidden = ordered.length === 0;
     els.clearBtn.disabled = state.busy || ordered.length === 0;
 
@@ -182,6 +184,7 @@
       state.ruleCount = 0;
       state.pinCount = 0;
       state.captures = [];
+      state.responseCount = 0;
       state.domains = [];
       state.captureDomains = null;
       render();
@@ -198,6 +201,7 @@
         state.ruleCount = Array.isArray(response.mockRules) ? response.mockRules.length : 0;
         state.pinCount = Array.isArray(response.pins) ? response.pins.length : 0;
         state.captures = Array.isArray(response.captures) ? response.captures : [];
+        state.responseCount = Number.isFinite(response.responseCount) ? response.responseCount : state.captures.length;
         state.domains = Array.isArray(response.domains) ? response.domains : [];
         state.captureDomains = Array.isArray(response.captureDomains) ? response.captureDomains : null;
       } else {
@@ -217,6 +221,7 @@
       state.ruleCount = 0;
       state.pinCount = 0;
       state.captures = [];
+      state.responseCount = 0;
       state.domains = [];
       state.captureDomains = null;
     }
@@ -224,6 +229,7 @@
     const signature = JSON.stringify([
       state.tabId,
       state.connected,
+      state.responseCount,
       state.error,
       state.inspectEnabled,
       state.ruleCount,
@@ -232,7 +238,7 @@
       state.domainsBusy,
       state.domains,
       state.captureDomains,
-      state.captures.map((c) => [c.id, c.url, c.method, c.status, c.valueCount, c.operationName, c.durationMs, c.time])
+      state.captures.map((c) => [c.id, c.url, c.method, c.status, c.valueCount, c.operationName, c.durationMs, c.time, c.observationCount])
     ]);
     if (force || signature !== lastSignature) {
       lastSignature = signature;

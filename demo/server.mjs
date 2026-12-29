@@ -109,6 +109,7 @@ const STRESS_BATCHES = 12;
 const STRESS_SLOTS = 10;
 
 let requestSeq = 0;
+let snapshotSequence = 0;
 
 function sendJson(res, status, body, delayMs) {
   const send = () => {
@@ -139,6 +140,12 @@ function readBody(req) {
 function handleApi(req, res, url) {
   const requestId = "req-" + ++requestSeq;
   const generatedAt = new Date().toISOString();
+
+  if (url.pathname === "/api/snapshot" && req.method === "GET") {
+    const first = snapshotSequence++ === 0;
+    sendJson(res, 200, { value: first ? "tulip" : "garnet" }, first ? 250 : 0);
+    return true;
+  }
 
   if (url.pathname === "/api/profile" && req.method === "GET") {
     sendJson(res, 200, { data: PROFILE, meta: { requestId, generatedAt } }, 140);

@@ -431,7 +431,9 @@
         group = Object.assign({}, match, { sourceCaptureCount: 0, sourceValueVariants: [] });
         groups.set(key, group);
       }
-      group.sourceCaptureCount++;
+      group.sourceCaptureCount += Number.isSafeInteger(match.observationCount) && match.observationCount > 0
+        ? match.observationCount
+        : 1;
       const valueType = match.valueType || typeof match.value;
       let variant = group.sourceValueVariants.find((entry) => entry.valueType === valueType && entry.value === match.value);
       if (!variant) {
@@ -577,6 +579,7 @@
         url: hit.capture.url,
         status: hit.capture.status,
         time: hit.capture.time,
+        observationCount: hit.capture.observationCount || 1,
         operationName: hit.capture.operationName || null,
         path: hit.path,
         value: hit.value,

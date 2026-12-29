@@ -13,6 +13,7 @@
   const MAX_BODY_BYTES = 600 * 1024;
   const MAX_BODY_CHARS = 600 * 1024;
   const MAX_REQUEST_BODY_CHARS = 20 * 1024;
+  let requestSequence = 0;
   let mockRules = [];
   let mockState = null;
   const xhrMeta = new WeakMap();
@@ -103,6 +104,8 @@
         contentType,
         requestBody: meta.requestBody,
         operationName: meta.operationName,
+        requestIdentityComplete: meta.requestIdentityComplete,
+        requestSequence: meta.requestSequence,
         responseText,
         mockMap: mocked ? mocked.map : null,
         time: Date.now(),
@@ -186,6 +189,8 @@
               contentType,
               requestBody: meta.requestBody,
               operationName: meta.operationName,
+              requestIdentityComplete: meta.requestIdentityComplete,
+              requestSequence: meta.requestSequence,
               responseText: mocked.text,
               mockMap: mocked.map,
               time: Date.now(),
@@ -222,6 +227,8 @@
       contentType,
       requestBody: meta.requestBody,
       operationName: meta.operationName,
+      requestIdentityComplete: meta.requestIdentityComplete,
+      requestSequence: meta.requestSequence,
       responseText: text,
       time: Date.now(),
       durationMs: Math.round(performance.now() - meta.start)
@@ -345,6 +352,8 @@
           contentType,
           requestBody: meta.requestBody,
           operationName: meta.operationName,
+          requestIdentityComplete: meta.requestIdentityComplete,
+          requestSequence: meta.requestSequence,
           responseText: text,
           time: Date.now(),
           durationMs: Math.round(performance.now() - meta.start)
@@ -357,30 +366,44 @@
     let rawUrl = null;
     let method = "GET";
     let body = null;
+    let requestIdentityComplete = false;
 
     if (typeof input === "string") {
       rawUrl = input;
+      requestIdentityComplete = true;
     } else if (typeof URL !== "undefined" && input instanceof URL) {
       rawUrl = input.href;
+      requestIdentityComplete = true;
     } else if (input && typeof input === "object" && typeof input.url === "string") {
       rawUrl = input.url;
       if (typeof input.method === "string") method = input.method;
+      requestIdentityComplete = input.body == null;
     }
 
     if (init && typeof init === "object") {
       if (typeof init.method === "string") method = init.method;
-      if (typeof init.body === "string") body = init.body;
+      if (typeof init.body === "string") {
+        body = init.body;
+        requestIdentityComplete = body.length <= MAX_REQUEST_BODY_CHARS;
+      } else if (init.body === null) {
+        requestIdentityComplete = true;
+      } else if (init.body !== undefined) {
+        requestIdentityComplete = false;
+      }
     }
 
     const url = rawUrl ? safeUrl(rawUrl) : null;
     if (!url) return null;
 
-    const requestBody = body ? body.slice(0, MAX_REQUEST_BODY_CHARS) : null;
+    const requestBody = typeof body === "string" ? body.slice(0, MAX_REQUEST_BODY_CHARS) : null;
+    if (typeof body === "string" && body.length > MAX_REQUEST_BODY_CHARS) requestIdentityComplete = false;
     return {
       url,
       method: String(method || "GET").toUpperCase(),
       requestBody,
       operationName: detectOperationName(requestBody),
+      requestIdentityComplete,
+      requestSequence: ++requestSequence,
       start
     };
   }
@@ -422,6 +445,8 @@
             method: String(method || "GET").toUpperCase(),
             requestBody: null,
             operationName: null,
+            requestIdentityComplete: false,
+            requestSequence: 0,
             start: 0
           }
         : null);
@@ -440,7 +465,13 @@
           const requestBody = body.slice(0, MAX_REQUEST_BODY_CHARS);
           meta.requestBody = requestBody;
           meta.operationName = detectOperationName(requestBody);
+          meta.requestIdentityComplete = body.length <= MAX_REQUEST_BODY_CHARS;
+        } else if (body == null) {
+          meta.requestIdentityComplete = true;
+        } else {
+          meta.requestIdentityComplete = false;
         }
+        meta.requestSequence = ++requestSequence;
         meta.start = performance.now();
         const xhr = this;
         if (hasRulesForUrl(meta.url)) {

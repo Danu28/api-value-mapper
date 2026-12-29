@@ -722,15 +722,106 @@ try {
   // ---------------------------------------------------------------------------
   // 5. Exact text match + response preview + copy button
   // ---------------------------------------------------------------------------
-  step("Capturing a repeated profile response for source grouping");
+  step("Updating a repeated request to its latest response");
+  const profileBeforeRepeat = state1.captures.find((capture) => capture.method === "GET" && new URL(capture.url).pathname === "/api/profile");
+  assert.ok(profileBeforeRepeat, "initial profile response should be captured");
   await page.evaluate("fetch('/api/profile', { cache: 'no-store' }).then((response) => response.json())");
-  await waitFor("second profile response captured", async () => {
+  const repeatedProfileState = await waitFor("profile response replaces its previous snapshot", async () => {
     const state = await sendToTab({ type: "avm:state" });
-    return state.captures.filter((capture) => capture.method === "GET" && new URL(capture.url).pathname === "/api/profile").length >= 2;
+    const profiles = state.captures.filter((capture) => capture.method === "GET" && new URL(capture.url).pathname === "/api/profile");
+    return profiles.length === 1 && profiles[0].observationCount === 2 ? state : null;
   }, 4000);
+  assert.equal(repeatedProfileState.responseCount, state1.responseCount + 1);
+  const latestProfile = repeatedProfileState.captures.find((capture) => new URL(capture.url).pathname === "/api/profile");
+  assert.equal(latestProfile.id, profileBeforeRepeat.id, "updates should keep the request snapshot identity");
+  assert.equal(latestProfile.snapshotObservationCount, 1, "changed response JSON becomes the current snapshot");
+
+  step("Keeping the newest-started response when same-URL calls finish out of order");
+  const snapshotValues = await page.evaluate(`(async () => {
+    const responses = await Promise.all([
+      fetch("/api/snapshot", { cache: "no-store" }).then((response) => response.json()),
+      fetch("/api/snapshot", { cache: "no-store" }).then((response) => response.json())
+    ]);
+    const probe = document.createElement("div");
+    probe.id = "avm-snapshot-probe";
+    const oldValue = document.createElement("span");
+    oldValue.id = "avm-snapshot-old";
+    oldValue.textContent = responses[0].value;
+    const currentValue = document.createElement("span");
+    currentValue.id = "avm-snapshot-current";
+    currentValue.textContent = responses[1].value;
+    probe.append("Old response: ", oldValue, " · Current response: ", currentValue);
+    document.body.append(probe);
+    return responses.map((response) => response.value);
+  })()`);
+  assert.deepEqual(snapshotValues, ["tulip", "garnet"]);
+  const outOfOrderState = await waitFor("out-of-order responses coalesce into one current snapshot", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    const snapshots = state.captures.filter((capture) => new URL(capture.url).pathname === "/api/snapshot");
+    return snapshots.length === 1 && snapshots[0].observationCount === 2 ? state : null;
+  }, 5000);
+  assert.equal(outOfOrderState.responseCount, repeatedProfileState.responseCount + 2);
+  assert.equal(outOfOrderState.captures.find((capture) => new URL(capture.url).pathname === "/api/snapshot").snapshotObservationCount, 1);
+
+  const repeatedSnapshot = await page.evaluate(`fetch("/api/snapshot", { cache: "no-store" }).then((response) => response.json())`);
+  assert.equal(repeatedSnapshot.value, "garnet");
+  const stableSnapshotState = await waitFor("identical response updates observation count without another snapshot", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    const snapshots = state.captures.filter((capture) => new URL(capture.url).pathname === "/api/snapshot");
+    return snapshots.length === 1 && snapshots[0].observationCount === 3 ? state : null;
+  }, 5000);
+  assert.equal(stableSnapshotState.responseCount, repeatedProfileState.responseCount + 3);
+  assert.equal(stableSnapshotState.captures.find((capture) => new URL(capture.url).pathname === "/api/snapshot").snapshotObservationCount, 2);
+
+  await page.evaluate(`new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("GET", "/api/snapshot");
+    xhr.onload = () => resolve(JSON.parse(xhr.responseText));
+    xhr.onerror = reject;
+    xhr.send();
+  })`);
+  const xhrSnapshotState = await waitFor("XHR updates the same request snapshot", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    const snapshots = state.captures.filter((capture) => new URL(capture.url).pathname === "/api/snapshot");
+    return snapshots.length === 1 && snapshots[0].observationCount === 4 ? state : null;
+  }, 5000);
+  assert.equal(xhrSnapshotState.responseCount, repeatedProfileState.responseCount + 4);
+  assert.equal(xhrSnapshotState.captures.find((capture) => new URL(capture.url).pathname === "/api/snapshot").snapshotObservationCount, 3);
+
+  const openDrawer = await page.evaluate(`!document.querySelector("#avm-host").shadowRoot.querySelector(".drawer").hidden`);
+  if (openDrawer) {
+    const closePoint = await page.evaluate(`(() => {
+      const button = document.querySelector("#avm-host").shadowRoot.querySelector(".d-close");
+      const rect = button.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    })()`);
+    await clickAt(page, closePoint.x, closePoint.y);
+  }
+
+  const oldSnapshotPoint = await centerOfText(page, `document.getElementById("avm-snapshot-old")`, "tulip");
+  await hoverAt(page, oldSnapshotPoint.x, oldSnapshotPoint.y);
+  await sleep(120);
+  const oldSnapshotPreview = await page.evaluate(`(() => {
+    const root = document.querySelector("#avm-host").shadowRoot;
+    return { rect: root.querySelector(".hoverbox").style.display, tooltip: root.querySelector(".tooltip").style.display };
+  })()`);
+  assert.equal(oldSnapshotPreview.rect, "none", "a value from the replaced response must no longer match");
+  assert.equal(oldSnapshotPreview.tooltip, "none");
+
+  const currentSnapshotPoint = await centerOfText(page, `document.getElementById("avm-snapshot-current")`, "garnet");
+  await hoverAt(page, currentSnapshotPoint.x, currentSnapshotPoint.y);
+  const currentSnapshotPreview = await waitFor("latest response value matches", async () => {
+    const info = await page.evaluate(`(() => {
+      const root = document.querySelector("#avm-host").shadowRoot;
+      return { rect: root.querySelector(".hoverbox").style.display, path: root.querySelector(".tt-path").textContent };
+    })()`);
+    return info.rect === "block" ? info : null;
+  }, 4000);
+  assert.equal(currentSnapshotPreview.path, "value");
 
   step("Hovering and clicking a partial customer name");
   const namePoint = await centerOfText(page, `document.querySelector('tr[data-order-id="ORD-1042"] .customer-name')`, "Maya");
+  await hoverAt(page, 2, 2);
   await hoverAt(page, namePoint.x, namePoint.y);
   const namePreview = await waitFor("partial name hover preview", async () => {
     const info = await page.evaluate(`(() => {
@@ -804,7 +895,7 @@ try {
     profileCandidates.length,
     "each repeated profile URL/path should render once"
   );
-  assert.ok(profileCandidates.every((candidate) => /2 captures/.test(candidate.sourceSummary)));
+  assert.ok(profileCandidates.every((candidate) => /2 responses observed/.test(candidate.sourceSummary)));
   assert.ok(profileCandidates.some((candidate) => /Maya Chen/.test(candidate.sourceSummary)));
   assert.equal(candidateDetails.candidates[0].reason, "partial text match");
   assert.match(candidateDetails.candidates[0].explanation, /part of the API value/);
@@ -959,7 +1050,8 @@ try {
     return state.captures.some((c) => c.url.includes("/api/orders?status=shipped")) ? state : null;
   }, 5000);
   assert.equal(state2.captures.length, 7);
-  console.log("  captured after filter:", state2.captures.length);
+  assert.equal(state2.responseCount, xhrSnapshotState.responseCount + 1);
+  console.log("  latest snapshots after filter:", state2.captures.length, "from", state2.responseCount, "responses");
   step("Verifying a rejected fetch is forwarded unchanged");
   const rejection = await page.evaluate(`(async () => {
     const controller = new AbortController();
@@ -974,13 +1066,14 @@ try {
   })()`);
   assert.equal(rejection, "AbortError", "the fetch wrapper must forward rejections unchanged");
   const stateAfterAbort = await sendToTab({ type: "avm:state" });
-  assert.equal(stateAfterAbort.captures.length, 7, "a rejected fetch should not produce a capture");
+  assert.equal(stateAfterAbort.captures.length, 7, "a rejected fetch should not produce a snapshot");
+  assert.equal(stateAfterAbort.responseCount, state2.responseCount, "a rejected fetch should not increase response observations");
 
   const badgeBefore = await waitFor("badge to show capture count", async () => {
     const text = await sw.evaluate(`chrome.action.getBadgeText({ tabId: ${demoTabId} })`);
-    return text === "7" ? text : null;
+    return text === String(state2.responseCount) ? text : null;
   }, 4000);
-  assert.equal(badgeBefore, "7");
+  assert.equal(badgeBefore, String(state2.responseCount));
 
   // ---------------------------------------------------------------------------
   // 9. Popup: list captures, toggle inspect, clear captures
@@ -1023,11 +1116,12 @@ try {
     await waitFor("popup reload", async () => (await popup.evaluate(`document.readyState === "complete" && !!document.getElementById("inspect-toggle")`)));
   }
 
-  const popupInfo = await waitFor("popup to show 7 responses", async () => {
+  const popupInfo = await waitFor("popup to show 7 latest snapshots", async () => {
     const info = await popup.evaluate(`({
       captures: document.getElementById("stat-captures").textContent,
       values: document.getElementById("stat-values").textContent,
       items: document.querySelectorAll("#list .cap").length,
+      profileSummary: Array.from(document.querySelectorAll("#list .cap")).find((item) => item.querySelector(".cap-url")?.textContent === "/api/profile")?.innerText || "",
       status: document.getElementById("status").hidden ? "" : document.getElementById("status").textContent,
       empty: document.getElementById("empty").hidden ? "" : document.getElementById("empty").textContent,
       toggleDisabled: document.getElementById("inspect-toggle").disabled,
@@ -1038,7 +1132,7 @@ try {
     })`);
     return info.items === 7 ? info : null;
   }, 8000);
-  assert.equal(popupInfo.captures, "7");
+  assert.equal(popupInfo.captures, String(state2.responseCount));
   assert.equal(popupInfo.status, "");
   assert.equal(popupInfo.toggleDisabled, false);
   assert.equal(popupInfo.title, "Select mode");
@@ -1051,6 +1145,7 @@ try {
   console.log("  popup:", popupInfo.captures, "responses,", popupInfo.values, "values");
   assert.ok(popupInfo.domain, "popup should list the observed API response domain");
   assert.equal(popupInfo.domainChecked, true, "all API domains should be selected initially");
+  assert.match(popupInfo.profileSummary, /2 responses observed/);
 
   step("Filtering captured responses by API domain");
   const domainCheckbox = `document.querySelector('#domain-list input[data-domain="${popupInfo.domain}"]')`;
@@ -1143,6 +1238,46 @@ try {
   step("Badge count check via service worker");
   const badge = await sw.evaluate(`chrome.action.getBadgeText({ tabId: ${demoTabId} })`);
   assert.equal(badge, "", "badge should be empty after clearing captures");
+
+  step("Keeping identical POSTs together and distinct request bodies separate");
+  await page.evaluate(`(async () => {
+    const productBody = JSON.stringify({ operationName: "ProductDetails", query: "query ProductDetails { product { id } }" });
+    const otherBody = JSON.stringify({ operationName: "OtherDetails", query: "query OtherDetails { other }" });
+    const options = (body) => ({ method: "POST", headers: { "content-type": "application/json" }, body });
+    await Promise.all([
+      fetch("/api/graphql", options(productBody)),
+      fetch("/api/graphql", options(productBody)),
+      fetch("/api/graphql", options(otherBody))
+    ]);
+  })()`);
+  const knownBodyState = await waitFor("known request bodies use distinct latest snapshots", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    const graphql = state.captures.filter((capture) => new URL(capture.url).pathname === "/api/graphql");
+    return state.responseCount === 3 && graphql.length === 2 ? { state, graphql } : null;
+  }, 5000);
+  const productSnapshot = knownBodyState.graphql.find((capture) => capture.operationName === "ProductDetails");
+  const otherSnapshot = knownBodyState.graphql.find((capture) => capture.operationName === "OtherDetails");
+  assert.equal(productSnapshot.observationCount, 2);
+  assert.equal(otherSnapshot.observationCount, 1);
+
+  step("Keeping requests with unreadable bodies separate");
+  await page.evaluate(`(async () => {
+    const body = JSON.stringify({ operationName: "OpaqueDetails", query: "query OpaqueDetails { other }" });
+    const makeRequest = () => new Request("/api/graphql", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body
+    });
+    await Promise.all([fetch(makeRequest()), fetch(makeRequest())]);
+  })()`);
+  const opaqueBodyState = await waitFor("unreadable request bodies remain separate", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    const graphql = state.captures.filter((capture) => new URL(capture.url).pathname === "/api/graphql");
+    return state.responseCount === 5 && graphql.length === 4 ? { state, graphql } : null;
+  }, 5000);
+  const opaqueSnapshots = opaqueBodyState.graphql.filter((capture) => capture.operationName === null);
+  assert.equal(opaqueSnapshots.length, 2);
+  assert.ok(opaqueSnapshots.every((capture) => capture.observationCount === 1));
 
   step("Pinning an ambiguous source gives 1 of 1 without changing page data");
   await sendToTab({ type: "avm:inspect", enabled: false });
