@@ -5,6 +5,7 @@
 
   const els = {
     toggle: $("inspect-toggle"),
+    inspectDesc: $("inspect-desc"),
     mockDesc: $("mock-desc"),
     mockClear: $("mock-clear"),
     status: $("status"),
@@ -93,6 +94,9 @@
 
     els.toggle.disabled = !connected || state.busy;
     els.toggle.setAttribute("aria-checked", state.inspectEnabled ? "true" : "false");
+    els.inspectDesc.textContent = state.inspectEnabled
+      ? "Active: hover a value and click for details. Clicks won't reach the page; press Esc or Stop to exit. Auto marks and Select text are in the banner."
+      : "Hover a value to preview, then click for details. Clicks won't reach the page until Esc or Stop. Auto marks and Select text are in the page banner.";
     els.mockDesc.textContent =
       state.ruleCount + " mock rule" + (state.ruleCount === 1 ? "" : "s") +
       " · " + state.pinCount + " pinned source" + (state.pinCount === 1 ? "" : "s") +
@@ -147,8 +151,12 @@
       els.list.replaceChildren();
       els.empty.hidden = false;
       els.empty.textContent = connected
-        ? "No JSON API responses captured yet. Use the page (load, filter, refresh), then check back here."
-        : "Waiting for the page…";
+        ? "No JSON API responses captured yet. Reload the page or trigger an API action (for example, search, filter, or refresh)."
+        : state.error === "no-tab"
+          ? "No active tab is available to capture."
+          : state.error === "unreachable"
+            ? "No captures available: open an HTTP(S) page and reload it if the extension was installed or reloaded while this tab was open."
+            : "Connecting to this page…";
       return;
     }
 

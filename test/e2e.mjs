@@ -1042,7 +1042,7 @@ try {
   assert.equal(popupInfo.status, "");
   assert.equal(popupInfo.toggleDisabled, false);
   assert.equal(popupInfo.title, "Select mode");
-  assert.match(popupInfo.description, /Hover a value to preview its API match/);
+  assert.match(popupInfo.description, /Clicks won't reach the page until Esc or Stop/);
   assert.ok(Number(popupInfo.values) > 50, "expected indexed values > 50, got " + popupInfo.values);
   const popupShot = await popup.send("Page.captureScreenshot", { format: "png" });
   const popupShotPath = path.join(artifactsDir, "popup.png");
@@ -1099,10 +1099,14 @@ try {
     return state.inspectEnabled === true;
   }, 5000);
   const popupToggled = await waitFor("popup toggle reflected", async () => {
-    const checked = await popup.evaluate(`document.getElementById("inspect-toggle").getAttribute("aria-checked")`);
-    return checked === "true";
+    const info = await popup.evaluate(`({
+      checked: document.getElementById("inspect-toggle").getAttribute("aria-checked"),
+      description: document.getElementById("inspect-desc").textContent
+    })`);
+    return info.checked === "true" && info.description.includes("Active:");
   }, 4000);
   assert.equal(popupToggled, true);
+  assert.match(await popup.evaluate(`document.getElementById("inspect-desc").textContent`), /press Esc or Stop to exit/);
   const hostAfterPopup = await page.evaluate(`!!document.querySelector("#avm-host")`);
   assert.equal(hostAfterPopup, true, "overlay should appear after popup toggle");
 
@@ -1112,6 +1116,9 @@ try {
     const state = await sendToTab({ type: "avm:state" });
     return state.inspectEnabled === false;
   }, 5000);
+  await waitFor("popup instructions return to inactive state", async () => {
+    return (await popup.evaluate(`document.getElementById("inspect-desc").textContent.includes("Hover a value to preview")`));
+  }, 4000);
   const hostAfterOff = await page.evaluate(`document.querySelector("#avm-host") === null`);
   assert.equal(hostAfterOff, true, "overlay should be removed after popup toggle off");
 
@@ -1131,6 +1138,7 @@ try {
     return info.captures === "0" && info.emptyHidden === false ? info : null;
   }, 5000);
   assert.match(popupAfterClear.emptyText, /No JSON API responses captured yet/);
+  assert.match(popupAfterClear.emptyText, /Reload the page or trigger an API action/);
 
   step("Badge count check via service worker");
   const badge = await sw.evaluate(`chrome.action.getBadgeText({ tabId: ${demoTabId} })`);

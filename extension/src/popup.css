@@ -104,6 +104,12 @@ main {
   border-color: var(--accent);
 }
 
+.inspect-card:focus-visible,
+.link-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .inspect-card:disabled {
   cursor: not-allowed;
   opacity: 0.6;
@@ -213,6 +219,11 @@ main {
   flex: none;
   margin: 0;
   accent-color: var(--accent);
+}
+
+.domain-option input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .status {
