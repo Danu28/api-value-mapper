@@ -21,9 +21,9 @@
     $("user-initials").textContent = data.user.initials;
     $("user-name").textContent = data.user.name;
     $("user-email").textContent = data.user.email;
-    $("notif-count").textContent = String(data.notifications);
-    $("stat-open").textContent = String(data.stats.openTickets);
-    $("stat-resolved").textContent = String(data.stats.resolved);
+    $("notif-count").textContent = data.notifications;
+    $("stat-open").textContent = data.stats.openTickets;
+    $("stat-resolved").textContent = data.stats.resolved;
     $("stat-response").textContent = data.stats.avgResponseMinutes + " min";
   }
 
@@ -202,17 +202,18 @@
   }
 
 
-  document.querySelectorAll(".filter").forEach((button) => {
+  const filters = document.querySelectorAll(".filter");
+  filters.forEach((button) => {
     button.addEventListener("click", () => {
       activeStatus = button.dataset.status || "all";
-      document.querySelectorAll(".filter").forEach((b) => b.classList.toggle("is-active", b === button));
+      filters.forEach((filter) => filter.classList.toggle("is-active", filter === button));
       loadOrders();
     });
   });
 
   $("refresh-btn").addEventListener("click", () => {
     refreshCount++;
-    $("refresh-count").textContent = String(refreshCount);
+    $("refresh-count").textContent = refreshCount;
     loadAll();
   });
 

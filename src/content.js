@@ -129,7 +129,6 @@
   }
 
   function ingestCaptureNow(raw) {
-    if (!raw || typeof raw !== "object") return;
     const url = typeof raw.url === "string" ? raw.url : "";
     if (!/^https?:/i.test(url)) return;
     const responseText = typeof raw.responseText === "string" ? raw.responseText : "";
@@ -232,15 +231,18 @@
     }
     if (removedPins) saveSession();
 
-    const retained = captures.filter((capture) => !captureDomains || captureDomains.has(capture.domain));
-    const removedCaptures = retained.length !== captures.length;
-    if (removedCaptures) {
-      captures.splice(0, captures.length, ...retained);
-      captureById.clear();
-      for (const capture of captures) captureById.set(capture.id, capture);
-      recordContextCache.clear();
-      searchIndex = null;
-      searchDirty = true;
+    let removedCaptures = false;
+    if (captureDomains) {
+      const retained = captures.filter((capture) => captureDomains.has(capture.domain));
+      removedCaptures = retained.length !== captures.length;
+      if (removedCaptures) {
+        captures.splice(0, captures.length, ...retained);
+        captureById.clear();
+        for (const capture of captures) captureById.set(capture.id, capture);
+        recordContextCache.clear();
+        searchIndex = null;
+        searchDirty = true;
+      }
     }
     if (!removedCaptures && !removedPins) return;
 
@@ -718,7 +720,6 @@ code, pre { font-family: var(--mono); }
   border: 0; background: var(--surface); padding: 3px 9px; border-radius: 999px;
   font-size: 11px; font-weight: 600; display: inline-flex; align-items: center; gap: 5px;
 }
-.banner-text-select:hover, .banner-marks:hover { background: var(--border); }
 .banner-stop:hover { background: var(--border); }
 .banner-stop kbd {
   font: 600 10px/1 var(--mono); padding: 2px 4px; border-radius: 3px;
@@ -752,11 +753,10 @@ code, pre { font-family: var(--mono); }
 .d-title { font-size: 13px; font-weight: 700; letter-spacing: .01em; }
 .d-close {
   width: 26px; height: 26px; border: 0; border-radius: 8px; background: transparent;
-  color: var(--muted); font-size: 18px; line-height: 1;
+  color: var(--muted); font-size: 18px; line-height: 1; touch-action: manipulation;
   display: inline-flex; align-items: center; justify-content: center;
 }
 .d-close:hover { background: var(--surface); color: var(--fg); }
-.d-close { cursor: pointer; touch-action: manipulation; }
 .d-resize-handle {
   position: absolute; right: 2px; bottom: 2px; width: 18px; height: 18px;
   padding: 0; border: 0; border-radius: 4px; background: transparent;
@@ -1921,16 +1921,20 @@ code, pre { font-family: var(--mono); }
     ui.banner.style.top = Math.round(Math.min(maxTop, Math.max(8, rect.top))) + "px";
   }
 
-  function beginDrawerDrag(event) {
-    if (!inspectOn || !ui || ui.drawer.hidden || event.button !== 0) return;
-    if (event.target instanceof Element && event.target.closest(".d-close")) return;
-    const rect = ui.drawer.getBoundingClientRect();
+  function positionDrawer(rect) {
     ui.drawer.style.left = Math.round(rect.left) + "px";
     ui.drawer.style.right = "auto";
     ui.drawer.style.top = Math.round(rect.top) + "px";
     ui.drawer.style.bottom = "auto";
     ui.drawer.style.width = Math.round(rect.width) + "px";
     ui.drawer.style.height = Math.round(rect.height) + "px";
+  }
+
+  function beginDrawerDrag(event) {
+    if (!inspectOn || !ui || ui.drawer.hidden || event.button !== 0) return;
+    if (event.target instanceof Element && event.target.closest(".d-close")) return;
+    const rect = ui.drawer.getBoundingClientRect();
+    positionDrawer(rect);
     const positioned = ui.drawer.getBoundingClientRect();
     drawerDrag = {
       pointerId: event.pointerId,
@@ -1967,12 +1971,7 @@ code, pre { font-family: var(--mono); }
   function beginDrawerResize(event) {
     if (!inspectOn || !ui || ui.drawer.hidden || event.button !== 0) return;
     const rect = ui.drawer.getBoundingClientRect();
-    ui.drawer.style.left = Math.round(rect.left) + "px";
-    ui.drawer.style.right = "auto";
-    ui.drawer.style.top = Math.round(rect.top) + "px";
-    ui.drawer.style.bottom = "auto";
-    ui.drawer.style.width = Math.round(rect.width) + "px";
-    ui.drawer.style.height = Math.round(rect.height) + "px";
+    positionDrawer(rect);
     drawerResize = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, width: rect.width, height: rect.height };
     event.currentTarget.setPointerCapture(event.pointerId);
     ui.drawer.classList.add("resizing");

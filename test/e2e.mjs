@@ -59,7 +59,6 @@ class CDP {
     this.label = label;
     this.nextId = 1;
     this.pending = new Map();
-    this.events = [];
   }
 
   async connect() {
@@ -76,8 +75,6 @@ class CDP {
         this.pending.delete(msg.id);
         if (msg.error) reject(new Error(msg.error.message + " (" + this.label + ")"));
         else resolve(msg.result);
-      } else if (msg.method) {
-        this.events.push(msg);
       }
     });
     return this;

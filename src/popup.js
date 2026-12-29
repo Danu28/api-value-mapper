@@ -99,23 +99,21 @@
       ". Pin or mock an ambiguous value in the details panel.";
     els.mockClear.disabled = !connected || state.busy || (state.ruleCount === 0 && state.pinCount === 0);
 
-    if (state.error === "unreachable") {
-      els.status.hidden = false;
-      els.status.className = "status error";
-      els.status.textContent =
-        "Can't reach this tab. Content scripts only run on http(s) pages and don't attach to tabs opened before the extension was installed — reload the tab and reopen this popup.";
-    } else if (state.error === "no-tab") {
-      els.status.hidden = false;
-      els.status.className = "status error";
-      els.status.textContent = "No active tab found.";
-    } else if (state.error === "settings") {
-      els.status.hidden = false;
-      els.status.className = "status error";
-      els.status.textContent = "Could not save the capture domain setting.";
-    } else {
-      els.status.hidden = true;
-      els.status.textContent = "";
+    let statusMessage = "";
+    switch (state.error) {
+      case "unreachable":
+        statusMessage =
+          "Can't reach this tab. Content scripts only run on http(s) pages and don't attach to tabs opened before the extension was installed — reload the tab and reopen this popup.";
+        break;
+      case "no-tab":
+        statusMessage = "No active tab found.";
+        break;
+      case "settings":
+        statusMessage = "Could not save the capture domain setting.";
+        break;
     }
+    els.status.hidden = !statusMessage;
+    els.status.textContent = statusMessage;
 
     const domains = Array.from(new Set([...state.domains, ...(state.captureDomains || [])])).sort();
     els.domainsDesc.textContent = state.captureDomains === null
@@ -240,11 +238,7 @@
     render();
     const next = !state.inspectEnabled;
     try {
-      const response = await chrome.tabs.sendMessage(state.tabId, { type: "avm:inspect", enabled: next });
-      if (response && response.ok) {
-        state.inspectEnabled = !!response.inspectEnabled;
-        state.captures = Array.isArray(response.captures) ? response.captures : [];
-      }
+      await chrome.tabs.sendMessage(state.tabId, { type: "avm:inspect", enabled: next });
     } catch {
       state.error = "unreachable";
       state.connected = false;
@@ -258,10 +252,7 @@
     state.busy = true;
     render();
     try {
-      const response = await chrome.tabs.sendMessage(state.tabId, { type: "avm:clear" });
-      if (response && response.ok) {
-        state.captures = Array.isArray(response.captures) ? response.captures : [];
-      }
+      await chrome.tabs.sendMessage(state.tabId, { type: "avm:clear" });
     } catch {
       state.error = "unreachable";
       state.connected = false;
@@ -279,7 +270,7 @@
 
   async function saveDomainSelection(domains) {
     if (!state.connected || state.domainsBusy || state.tabId == null) return;
-    const selection = domains === null ? null : Array.from(new Set(domains)).sort();
+    const selection = domains === null ? null : domains.sort();
     state.domainsBusy = true;
     render();
     try {

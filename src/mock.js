@@ -110,12 +110,8 @@
       mockState.usedPrefixes.add(prefix);
       return { ok: true, rule: { url, path, value, token: prefix + "-" + value } };
     }
-    if (!mockState.usedNumbers.size && rule.existingNumbers) {
+    if (rule.existingNumbers) {
       collectNumbers(rule.existingNumbers, mockState.usedNumbers, 0);
-    } else if (rule.existingNumbers) {
-      const extra = new Set();
-      collectNumbers(rule.existingNumbers, extra, 0);
-      for (const number of extra) mockState.usedNumbers.add(number);
     }
     const isInteger = Number.isInteger(value);
     const decimals = String(value).split(".")[1];
@@ -145,7 +141,7 @@
     if (!rules.length || !json || typeof json !== "object") return null;
     const byPath = new Map();
     for (const rule of rules) {
-      if (!rule || typeof rule.path !== "string") continue;
+      if (typeof rule.path !== "string") continue;
       let byValue = byPath.get(rule.path);
       if (!byValue) {
         byValue = new Map();

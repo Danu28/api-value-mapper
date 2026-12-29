@@ -395,16 +395,15 @@
         meta = null;
       }
       const promise = originalFetch.apply(this, arguments);
-      if (meta && hasRulesForUrl(meta.url)) return promise.then((res) => mockFetchResponse(meta, res));
-      if (meta) {
-        try {
-          promise.then(
-            (res) => captureFetchResponse(meta, res),
-            () => {}
-          );
-        } catch {
-          /* ignore */
-        }
+      if (!meta) return promise;
+      if (hasRulesForUrl(meta.url)) return promise.then((res) => mockFetchResponse(meta, res));
+      try {
+        promise.then(
+          (res) => captureFetchResponse(meta, res),
+          () => {}
+        );
+      } catch {
+        /* ignore */
       }
       return promise;
     };
