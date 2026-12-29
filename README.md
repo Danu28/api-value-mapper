@@ -27,7 +27,7 @@ Select mode checks the word or number under the pointer and draws a tight previe
 
 ## Quick start
 
-1. Load the extension: open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and pick this folder.
+1. Load the extension: open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and pick the `extension/` folder.
 2. Start the demo app:
 
    ```bash
@@ -65,11 +65,11 @@ The demo exercises five data sources: `fetch` JSON, filtered `fetch` via query s
 
 ## How matching works
 
-1. `src/injected.js` runs in the page's main world at `document_start` and wraps `fetch` / `XMLHttpRequest` (responses are cloned/observed; page behavior is unchanged unless a scoped mock rule matches that response URL and leaf). JSON bodies up to 600 KB are posted to the isolated content script via `window.postMessage`.
-   With a scoped mock rule, `src/mock.js` transforms only the matching leaf in the MAIN world before the page reads it, using a rule-specific token; original values are sent alongside the capture as `mockMap` for provenance. Rule creation stays in the MAIN world (via `postMessage`); `src/content.js` persists the rule list and shows pin/mock controls.
-2. `src/content.js` stores up to 150 captures per document and indexes every leaf with `src/matcher.js` (`data.orders[2].customer.name` style paths). The popup's persisted API-domain allowlist is applied before capture storage and indexing; unchecked domains' current captures are removed.
+1. `extension/src/injected.js` runs in the page's main world at `document_start` and wraps `fetch` / `XMLHttpRequest` (responses are cloned/observed; page behavior is unchanged unless a scoped mock rule matches that response URL and leaf). JSON bodies up to 600 KB are posted to the isolated content script via `window.postMessage`.
+   With a scoped mock rule, `extension/src/mock.js` transforms only the matching leaf in the MAIN world before the page reads it, using a rule-specific token; original values are sent alongside the capture as `mockMap` for provenance. Rule creation stays in the MAIN world (via `postMessage`); `extension/src/content.js` persists the rule list and shows pin/mock controls.
+2. `extension/src/content.js` stores up to 150 captures per document and indexes every leaf with `extension/src/matcher.js` (`data.orders[2].customer.name` style paths). The popup's persisted API-domain allowlist is applied before capture storage and indexing; unchecked domains' current captures are removed.
 3. Select mode extracts the word or currency/number token under the pointer; **Select text** searches a manually dragged phrase. **Auto marks** optionally scans visible text and input values (up to 12,000 text nodes, 900 candidates, and 250 marks), tracks text/visibility changes, and rescans fields on input/change while enabled. All modes use the same local matcher and 1–100 heuristic score. Match ordering uses match type first (exact → case-insensitive → fragment → formatted number), then page-origin, UI-label/JSON-path, route, non-sensitive query context, and same-record fields that appear in nearby UI context. The score is a ranking aid, not a probability.
-4. `src/background.js` only maintains the toolbar badge; the popup talks to the active tab's content script directly.
+4. `extension/src/background.js` only maintains the toolbar badge; the popup talks to the active tab's content script directly.
 
 ## Limitations
 
@@ -103,15 +103,16 @@ CHROME_PATH="/path/to/chrome-for-testing" npm run test:e2e
 ## Project layout
 
 ```
-manifest.json        MV3 manifest (MAIN-world interceptor + isolated content script, popup, badge worker)
-src/
-  injected.js        MAIN-world fetch/XHR wrappers + opt-in response mocking (page context)
-  mock.js            pure type-preserving unique-value transform (shared across worlds and Node)
-  matcher.js         JSON flattening, value index, matching/ranking (shared with unit tests)
-  content.js         capture store, overlay marks, hover tooltip, drawer, popup messaging
-  background.js      toolbar badge
-  popup.html/.css/.js  capture list, inspect toggle, clear
-icons/               generated PNG icons
+extension/
+  manifest.json      MV3 manifest (MAIN-world interceptor + isolated content script, popup, badge worker)
+  src/
+    injected.js      MAIN-world fetch/XHR wrappers + opt-in response mocking (page context)
+    mock.js          pure type-preserving unique-value transform (shared across worlds and Node)
+    matcher.js       JSON flattening, value index, matching/ranking (shared with unit tests)
+    content.js       capture store, overlay marks, hover tooltip, drawer, popup messaging
+    background.js    toolbar badge
+    popup.html/.css/.js  capture list, inspect toggle, clear
+  icons/             generated PNG icons
 demo/
   server.mjs         zero-dependency mock API + static server (includes /api/stress)
   index.html/.css/.js  dashboard demo exercising fetch, XHR, GraphQL

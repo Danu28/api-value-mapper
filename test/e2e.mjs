@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
+const extensionDir = path.join(root, "extension");
 const artifactsDir = path.join(here, "artifacts");
 
 // Branded Chrome 137+ ignores --load-extension, so prefer Edge / Chromium / Chrome for Testing.
@@ -344,8 +345,8 @@ try {
       "--no-default-browser-check",
       "--disable-features=Translate,msEdgeTranslate",
       "--user-data-dir=" + profileDir,
-      "--disable-extensions-except=" + root,
-      "--load-extension=" + root,
+      "--disable-extensions-except=" + extensionDir,
+      "--load-extension=" + extensionDir,
       "--remote-debugging-port=" + cdpPort,
       "--window-size=1280,900",
       "about:blank"

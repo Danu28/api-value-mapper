@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const AVM = require("../src/matcher.js");
+const AVM = require("../extension/src/matcher.js");
 
 function capture(id, json, options = {}) {
   const cap = {
@@ -368,7 +368,7 @@ test("record context disambiguates same-value candidates from different records"
   assert.ok(ranked[0].scoreSignals.some((signal) => signal.label === "Same-record field matches UI context"));
 });
 
-const AVM_MOCK = require("../src/mock.js");
+const AVM_MOCK = require("../extension/src/mock.js");
 
 test("createRule + applyRules tag only targeted leaves and protect identifier keys", () => {
   const url = "http://127.0.0.1/api/orders";
