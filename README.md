@@ -74,6 +74,7 @@ The demo exercises five data sources: `fetch` JSON, filtered `fetch` via query s
 ## Limitations
 
 - JSON only. HTML, plain text, XML, binary, NDJSON and SSE responses are ignored, as are JSON bodies larger than 600 KB.
+- Privacy/trust model: captures and full URLs (with sensitive/tracking query values blanked at capture time) are held in memory in the content script, but pin/mock rules persist in per-tab `sessionStorage`, which page scripts on that origin can read. The MAIN-world/isolated-world bridge uses `postMessage`; page scripts can forge those messages, so rule/capture payloads are strictly validated and capped, but a hostile page can still poison its own index. Treat results on untrusted pages as hints, and avoid pinning/mock values that are secrets.
 - Top frame only (`all_frames: false`): responses and values inside iframes are not captured or mapped, and clicks inside an iframe reach the page normally while inspecting. Request bodies are only read when passed as strings, so `fetch(new Request(..., { body }))` won't expose a GraphQL operation name.
 - Values must appear literally (or as a formatted number) in the JSON. Derived strings (`3 days ago`, converted currencies, masked card numbers) won't match and therefore get no hover preview.
 - Identical values from different request identities or JSON paths produce multiple candidates. Repeated responses with the same complete request identity replace the searchable snapshot, so older values from that identity no longer match. The drawer orders current candidates by heuristic score and shows same-record sibling fields; **Pin this source** gives an immediate 1-of-1 match with no data changes, or **Mock this value** tags one leaf in future responses (requires reload). Ambiguous same-value matches are labeled in the drawer.
@@ -87,6 +88,7 @@ The demo exercises five data sources: `fetch` JSON, filtered `fetch` via query s
 No npm dependencies; Node 22+ (uses global `fetch` and `WebSocket`).
 
 ```bash
+npm run check      # syntax-check every extension/demo/test script
 npm test           # matcher + scoped-rule unit tests (paths, matching tiers, disambiguation, mocking)
 npm run test:e2e   # demo server + real browser with the extension loaded, driven over CDP
 node test/stress.mjs  # 120 calls: baseline 0/6 1-of-1, pin 1/1, one rule 1/1 with 1 tagged leaf
@@ -125,6 +127,9 @@ demo/
   index.html/.css/.js  dashboard demo exercising fetch, XHR, GraphQL
 test/
   matcher.test.mjs   node:test unit tests (includes mock transform)
+  redesign.test.mjs  node:test unit tests for segmented index, bounds, ranker v2
+  check.mjs          syntax check for all extension/demo/test scripts (npm run check)
+  bench.mjs          synthetic matcher benchmark (npm run bench)
   stress.mjs         optional 120-call duplicate-value diagnostic (AVM_MOCK=1 for mock run)
   e2e.mjs            CDP end-to-end test
 ```

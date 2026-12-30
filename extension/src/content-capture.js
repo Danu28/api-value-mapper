@@ -12,6 +12,10 @@ if (!AVM) throw new Error("API Value Mapper matcher (AVM) not loaded");
 
 const SOURCE = "api-value-mapper";
 const MAX_CAPTURES = 150;
+const MAX_TOTAL_LEAVES = 200000;
+const MAX_CAPTURE_BODY_CHARS = 600 * 1024;
+const MAX_MOCK_RULES = 100;
+const MAX_MOCK_MAP_ENTRIES = 500;
 const MAX_MARKS = 250;
 const MAX_CANDIDATES = 900;
 const MAX_VISITED_TEXT_NODES = 12000;
@@ -164,6 +168,52 @@ function getCapture(id) {
   return captureById.get(id) || null;
 }
 
+function normalizeMockMap(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const entries = Object.entries(value);
+  if (!entries.length || entries.length > MAX_MOCK_MAP_ENTRIES) return null;
+  const out = {};
+  for (const [key, entry] of entries) {
+    if (!key || key.length > 1000) return null;
+    if (typeof entry !== "string" && !Number.isFinite(entry)) return null;
+    Object.defineProperty(out, key, { value: entry, enumerable: true, writable: true, configurable: true });
+  }
+  return out;
+}
+
+function normalizeMockRules(rules) {
+  if (!Array.isArray(rules)) return [];
+  const out = [];
+  for (const rule of rules) {
+    if (out.length >= MAX_MOCK_RULES) break;
+    if (!rule || typeof rule !== "object") continue;
+    if (typeof rule.url !== "string" || !/^https?:\/\//i.test(rule.url) || rule.url.length > 2048) continue;
+    if (typeof rule.path !== "string" || !rule.path || rule.path.length > 1000) continue;
+    const valueOk = typeof rule.value === "string" ? rule.value.length <= 300 : Number.isFinite(rule.value);
+    if (!valueOk || typeof rule.token !== typeof rule.value || rule.token === rule.value) continue;
+    if (typeof rule.token === "number" && (!Number.isFinite(rule.token) || (Number.isInteger(rule.value) && !Number.isInteger(rule.token)))) continue;
+    if (typeof rule.token !== "string" && typeof rule.token !== "number") continue;
+    if (typeof rule.token === "string" && rule.token.length > 2000) continue;
+    out.push({ url: rule.url, path: rule.path, value: rule.value, token: rule.token });
+  }
+  return out;
+}
+
+function totalLeafCount() {
+  let total = 0;
+  for (const capture of captures) total += (capture.segment && capture.segment.leafCount) || 0;
+  return total;
+}
+
+function evictOldestCapture() {
+  const old = captures.shift();
+  if (!old) return;
+  captureById.delete(old.id);
+  if (old.requestKey && captureByRequestKey.get(old.requestKey) === old) captureByRequestKey.delete(old.requestKey);
+  if (searchIndex && searchIndex.segments) AVM.removeSegmentIndex(searchIndex, old.id);
+  invalidateRecordContext(old.id);
+}
+
 function responseCount() {
   let count = 0;
   for (const capture of captures) count += capture.observationCount || 1;
@@ -211,7 +261,7 @@ function ingestCaptureNow(raw) {
   const url = typeof raw.url === "string" ? raw.url : "";
   if (!/^https?:/i.test(url)) return;
   const responseText = typeof raw.responseText === "string" ? raw.responseText : "";
-  if (!responseText) return;
+  if (!responseText || responseText.length > MAX_CAPTURE_BODY_CHARS) return;
 
   let json;
   const parseStarted = performance.now();
@@ -239,7 +289,7 @@ function ingestCaptureNow(raw) {
   observedUrls.get(domain).add(pathname);
   if (!isCaptureAllowed(domain, pathname)) return;
 
-  const method = String(raw.method || "GET").toUpperCase();
+  const method = /^[A-Z]{1,10}$/.test(String(raw.method || "GET").toUpperCase()) ? String(raw.method).toUpperCase() : "GET";
   const requestKey = raw.requestIdentityComplete === true
     ? JSON.stringify([method, url, typeof raw.requestBody === "string" ? raw.requestBody : null])
     : null;
@@ -261,13 +311,13 @@ function ingestCaptureNow(raw) {
         statusText: typeof raw.statusText === "string" ? raw.statusText : "",
         time,
         durationMs: Number.isFinite(raw.durationMs) ? Math.round(raw.durationMs) : null,
-        operationName: typeof raw.operationName === "string" && raw.operationName ? raw.operationName : null,
-        requestBody: typeof raw.requestBody === "string" ? raw.requestBody : null,
+        operationName: typeof raw.operationName === "string" && raw.operationName ? raw.operationName.slice(0, 100) : null,
+        requestBody: typeof raw.requestBody === "string" ? raw.requestBody.slice(0, 20 * 1024) : null,
         requestSequence: requestSequence == null ? previous.requestSequence : requestSequence,
         snapshotObservationCount: unchanged ? previous.snapshotObservationCount + 1 : 1,
         json: unchanged ? previous.json : json,
         responseHash,
-        mockMap: raw.mockMap && typeof raw.mockMap === "object" ? raw.mockMap : null
+        mockMap: normalizeMockMap(raw.mockMap)
       });
       if (responseChanged) {
         upsertCaptureSegment(previous);
@@ -294,11 +344,11 @@ function ingestCaptureNow(raw) {
       statusText: typeof raw.statusText === "string" ? raw.statusText : "",
       time,
       durationMs: Number.isFinite(raw.durationMs) ? Math.round(raw.durationMs) : null,
-      operationName: typeof raw.operationName === "string" && raw.operationName ? raw.operationName : null,
-      requestBody: typeof raw.requestBody === "string" ? raw.requestBody : null,
+      operationName: typeof raw.operationName === "string" && raw.operationName ? raw.operationName.slice(0, 100) : null,
+      requestBody: typeof raw.requestBody === "string" ? raw.requestBody.slice(0, 20 * 1024) : null,
       json,
       responseHash,
-      mockMap: raw.mockMap && typeof raw.mockMap === "object" ? raw.mockMap : null,
+      mockMap: normalizeMockMap(raw.mockMap),
       index: null,
       segment: null
     };
@@ -307,15 +357,8 @@ function ingestCaptureNow(raw) {
     if (requestKey) captureByRequestKey.set(requestKey, capture);
 
     upsertCaptureSegment(capture);
-    while (captures.length > MAX_CAPTURES) {
-      const old = captures.shift();
-      captureById.delete(old.id);
-      if (old.requestKey && captureByRequestKey.get(old.requestKey) === old) {
-        captureByRequestKey.delete(old.requestKey);
-      }
-      if (searchIndex && searchIndex.segments) AVM.removeSegmentIndex(searchIndex, old.id);
-      invalidateRecordContext(old.id);
-    }
+    while (captures.length > MAX_CAPTURES) evictOldestCapture();
+    while (captures.length > 1 && totalLeafCount() > MAX_TOTAL_LEAVES) evictOldestCapture();
     searchVersion = searchIndex ? searchIndex.version || 0 : searchVersion;
   }
 
@@ -448,9 +491,7 @@ const SESSION_PINS = "avm:pins";
 function loadSession() {
   try {
     const savedRules = JSON.parse(sessionStorage.getItem(SESSION_RULES) || "[]");
-    if (Array.isArray(savedRules)) {
-      mockRules = savedRules.filter((r) => r && typeof r.url === "string" && typeof r.path === "string");
-    }
+    if (Array.isArray(savedRules)) mockRules = normalizeMockRules(savedRules);
     const savedPins = JSON.parse(sessionStorage.getItem(SESSION_PINS) || "[]");
     if (Array.isArray(savedPins)) {
       pins = new Map(savedPins.filter((p) => p && typeof p.key === "string").map((p) => [p.key, p]));
@@ -472,7 +513,7 @@ function saveSession() {
 
 function postMockRules() {
   try {
-    window.postMessage({ source: SOURCE, kind: "mockRules", rules: mockRules }, "*");
+    window.postMessage({ source: SOURCE, kind: "mockRules", rules: mockRules }, location.origin || "*");
   } catch {
     /* never break the page */
   }
@@ -517,7 +558,7 @@ function addMockRule(spec) {
       const data = event.data;
       if (!data || data.source !== SOURCE || data.kind !== "mockRuleResult" || data.requestId !== requestId) return;
       if (data.ok && Array.isArray(data.rules)) {
-        mockRules = data.rules;
+        mockRules = normalizeMockRules(data.rules);
         saveSession();
       }
       finish({ ok: !!data.ok, reason: data.reason || null, rule: data.rule || null, rules: mockRules });
@@ -534,7 +575,7 @@ function addMockRule(spec) {
           spec: Object.assign({}, spec, { existingNumbers: collectExistingNumbers() }),
           requestId
         },
-        "*"
+        location.origin || "*"
       );
     } catch {
       finish({ ok: false, reason: "Could not reach the page interceptor." });

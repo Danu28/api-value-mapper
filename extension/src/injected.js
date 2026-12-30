@@ -13,15 +13,31 @@
   const MAX_BODY_BYTES = 600 * 1024;
   const MAX_BODY_CHARS = 600 * 1024;
   const MAX_REQUEST_BODY_CHARS = 20 * 1024;
+  const MAX_MOCK_RULES = 100;
+  const MAX_RULE_URL_CHARS = 2048;
+  const MAX_RULE_PATH_CHARS = 1000;
+  /* Page scripts can postMessage this window too, so rules are validated
+   * strictly below; that bounds (but cannot eliminate) forgery from the page. */
+  const TARGET_ORIGIN = location.origin && location.origin.startsWith("http") ? location.origin : "*";
   let requestSequence = 0;
   let mockRules = [];
   let mockState = null;
   const xhrMeta = new WeakMap();
 
+  function isValidMockRule(rule) {
+    if (!rule || typeof rule !== "object") return false;
+    if (typeof rule.url !== "string" || !rule.url || rule.url.length > MAX_RULE_URL_CHARS) return false;
+    if (!/^https?:\/\//i.test(rule.url)) return false;
+    if (typeof rule.path !== "string" || !rule.path || rule.path.length > MAX_RULE_PATH_CHARS) return false;
+    const valueOk = typeof rule.value === "string" ? rule.value.length <= 300 : Number.isFinite(rule.value);
+    if (!valueOk || typeof rule.token !== typeof rule.value || rule.token === rule.value) return false;
+    if (typeof rule.token === "number" && (!Number.isFinite(rule.token) || (Number.isInteger(rule.value) && !Number.isInteger(rule.token)))) return false;
+    if (typeof rule.token === "string") return rule.token.length <= 2000;
+    return typeof rule.token === "number";
+  }
+
   function setMockRules(rules) {
-    mockRules = Array.isArray(rules)
-      ? rules.filter((rule) => rule && typeof rule.url === "string" && typeof rule.path === "string")
-      : [];
+    mockRules = Array.isArray(rules) ? rules.filter(isValidMockRule).slice(0, MAX_MOCK_RULES) : [];
     if (globalThis.AVM_MOCK) mockState = globalThis.AVM_MOCK.createMockState(mockRules);
   }
 
@@ -43,10 +59,11 @@
     if (data.kind === "mockRules") {
       setMockRules(data.rules);
     } else if (data.kind === "createMockRule") {
+      if (!Number.isSafeInteger(data.requestId)) return;
       const result = globalThis.AVM_MOCK
         ? globalThis.AVM_MOCK.createRule(data.spec, mockState)
         : { ok: false, reason: "Unique-value mocks are unavailable." };
-      if (result.ok && !mockRules.some((r) => ruleKey(r) === ruleKey(result.rule))) {
+      if (result.ok && isValidMockRule(result.rule) && mockRules.length < MAX_MOCK_RULES && !mockRules.some((r) => ruleKey(r) === ruleKey(result.rule))) {
         mockRules.push(result.rule);
       }
       try {
@@ -60,7 +77,7 @@
             rule: result.rule || null,
             rules: mockRules.slice()
           },
-          "*"
+          TARGET_ORIGIN
         );
       } catch {
         /* never break the page */
@@ -239,7 +256,7 @@
 
   function postCapture(capture) {
     try {
-      window.postMessage({ source: SOURCE, kind: "capture", capture }, "*");
+      window.postMessage({ source: SOURCE, kind: "capture", capture }, TARGET_ORIGIN);
     } catch {
       /* never break the page */
     }
@@ -250,6 +267,14 @@
       const parsed = new URL(String(url), location.href);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
       parsed.hash = "";
+      /* Privacy: blank sensitive/tracking query values before the URL is stored,
+       * displayed, or used as a mock-rule key. Keys stay so grouping still works.
+       * Keep in sync with SENSITIVE/TRACKING_QUERY_KEY_RE in matcher.js. */
+      for (const key of [...parsed.searchParams.keys()]) {
+        if (/(?:auth|token|secret|password|credential|signature)|(?:^|[_-])key(?:$|[_-])/i.test(key) || /^(?:utm_.+|gclid|fbclid|dclid|msclkid)$/i.test(key)) {
+          parsed.searchParams.set(key, "");
+        }
+      }
       return parsed.href;
     } catch {
       return null;
