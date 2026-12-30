@@ -218,7 +218,7 @@
     if (typeof text !== "string" || text.length === 0 || text.length > MAX_BODY_CHARS) return;
     const contentType = xhr.getResponseHeader("content-type") || "";
     if (!shouldAttemptCapture(contentType)) return;
-    if (!parseJsonObject(text)) return;
+    if (!looksLikeJson(text)) return;
     postCapture({
       method: meta.method,
       url: meta.url,
@@ -282,6 +282,18 @@
     return lower.includes("json") || lower.startsWith("text/plain");
   }
 
+  // Cheap shape check only: the content script parses JSON exactly once.
+  // A full parse here (previous behaviour) doubled parse cost on every capture.
+  function looksLikeJson(text) {
+    if (typeof text !== "string") return false;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code === 32 || code === 9 || code === 10 || code === 13) continue;
+      return code === 123 || code === 91; // { or [
+    }
+    return false;
+  }
+
   function parseJsonObject(text) {
     if (typeof text !== "string") return null;
     const trimmed = text.trim();
@@ -343,7 +355,7 @@
       .then((result) => {
         if (!result) return;
         const text = result.text.length > MAX_BODY_CHARS ? result.text.slice(0, MAX_BODY_CHARS) : result.text;
-        if (!parseJsonObject(text)) return;
+        if (!looksLikeJson(text)) return;
         postCapture({
           method: meta.method,
           url: meta.url,

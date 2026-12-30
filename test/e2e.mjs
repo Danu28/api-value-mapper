@@ -662,8 +662,9 @@ try {
   assert.match(drawer1.text, /formatted number match/);
   assert.match(drawer1.text, /Heuristic score · not a probability/);
   assert.match(drawer1.text, new RegExp("[0-9]+/100"));
-  assert.ok(drawer1.text.includes("Same page origin (+6)"));
-  assert.ok(drawer1.text.includes("Response key aligns with UI context (+8)"));
+  // Ranker v2 scales context signals (origin x1.5, path-key x2) instead of v1 raw points.
+  assert.ok(drawer1.text.includes("Same page origin (+9)"));
+  assert.ok(drawer1.text.includes("Response key aligns with UI context (+16)"));
 
   const drawerSizeBefore = await page.evaluate(`(() => {
     const rect = document.querySelector("#avm-host").shadowRoot.querySelector(".drawer").getBoundingClientRect();
@@ -901,7 +902,7 @@ try {
   assert.match(candidateDetails.candidates[0].explanation, /part of the API value/);
   assert.equal(candidateDetails.candidates[0].pageText, "“Maya”");
   assert.equal(candidateDetails.candidates[0].apiValue, '= "Maya Chen"');
-  assert.match(candidateDetails.rankHint, /Match type sets the score band|Ambiguous value/);
+  assert.match(candidateDetails.rankHint, /Match type sets the score band|Ambiguous value|Scores combine match type/);
   assert.match(candidateDetails.rankHint, /not a probability/i);
 
   step("Expanding response JSON preview");
@@ -1344,19 +1345,30 @@ try {
   await clickAt(page, refPoint.x, refPoint.y);
   await waitFor("fresh captures", async () => {
     const state = await sendToTab({ type: "avm:state" });
-    return state && state.captures.length >= 5;
+    if (!state) return null;
+    const urls = state.captures.map((capture) => capture.url);
+    const has = (part) => urls.some((url) => url.includes(part));
+    return has("/api/profile") && has("/api/team") && has("/api/orders") ? state : null;
   }, 5000);
   await sendToTab({ type: "avm:inspect", enabled: true });
   const nameBefore = await page.evaluate(`document.getElementById("user-name").textContent`);
   assert.equal(nameBefore, "Maya Chen");
   const profileNamePoint = await centerOfText(page, `document.getElementById("user-name")`, "Maya");
   await clickAt(page, profileNamePoint.x, profileNamePoint.y);
-  const pinBtnPoint = await page.evaluate(`(() => {
-    const btn = document.querySelector("#avm-host").shadowRoot.querySelector(".m-card .pin-btn") || Array.from(document.querySelector("#avm-host").shadowRoot.querySelectorAll(".m-card .copy-btn")).find((b) => b.textContent === "Pin this source");
-    if (!btn) return null;
-    const r = btn.getBoundingClientRect();
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-  })()`);
+  // Refresh responses land asynchronously; wait until the drawer offers Pin.
+  const pinBtnPoint = await waitFor("pin button for ambiguous Maya Chen", async () => {
+    const point = await page.evaluate(`(() => {
+      const btn = document.querySelector("#avm-host").shadowRoot.querySelector(".m-card .pin-btn") || Array.from(document.querySelector("#avm-host").shadowRoot.querySelectorAll(".m-card .copy-btn")).find((b) => b.textContent === "Pin this source");
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    if (point) return point;
+    // Hide any stale drawer (it may cover the click point), then re-click to reopen it.
+    await page.evaluate(`document.querySelector("#avm-host").shadowRoot.querySelector(".drawer").hidden = true`);
+    await clickAt(page, profileNamePoint.x, profileNamePoint.y);
+    return null;
+  }, 8000);
   assert.ok(pinBtnPoint, "Pin this source action should be offered for ambiguous values");
   await clickAt(page, pinBtnPoint.x, pinBtnPoint.y);
   const pinnedDrawer = await waitFor("pinned drawer", async () => {

@@ -96,9 +96,65 @@
   const captureByRequestKey = new Map();
   let captureSeq = 0;
   let searchIndex = null;
-  let searchDirty = true;
+  let searchVersion = 0;
   let elementMatchCache = new WeakMap();
+  let contextCache = new WeakMap();
   const recordContextCache = new Map();
+  const metrics = {
+    ingests: 0, parseMs: 0, indexMs: 0, queries: 0, hitsExamined: 0,
+    scans: 0, incrementalScans: 0, contextComputations: 0, rankerVersion: 2
+  };
+  try {
+    if (window.sessionStorage.getItem("avm:ranker") === "1") metrics.rankerVersion = 1;
+  } catch { /* storage unavailable */ }
+  window.__avmDebug = {
+    metrics,
+    get searchVersion() { return searchVersion; },
+    setRankerVersion(version) {
+      metrics.rankerVersion = version === 1 ? 1 : 2;
+      try { window.sessionStorage.setItem("avm:ranker", String(metrics.rankerVersion)); } catch { /* ignore */ }
+      elementMatchCache = new WeakMap();
+      return metrics.rankerVersion;
+    }
+  };
+
+  function invalidateRecordContext(captureId) {
+    if (!captureId) { recordContextCache.clear(); return; }
+    const prefix = captureId + "\u0000";
+    for (const key of recordContextCache.keys()) {
+      if (key.startsWith(prefix)) recordContextCache.delete(key);
+    }
+  }
+
+  function hashResponseText(text) {
+    let hash = 2166136261;
+    for (let i = 0; i < text.length; i++) {
+      hash ^= text.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return text.length + ":" + (hash >>> 0).toString(16);
+  }
+
+  function ensureSearchIndex() {
+    if (!searchIndex || !searchIndex.segments) {
+      searchIndex = AVM.createSegmentedIndex(captures);
+    }
+    searchVersion = searchIndex.version || 0;
+    return searchIndex;
+  }
+
+  function upsertCaptureSegment(capture) {
+    const started = performance.now();
+    AVM.upsertSegmentIndex(ensureSearchIndex(), capture);
+    metrics.indexMs += Math.round(performance.now() - started);
+    searchVersion = searchIndex.version || 0;
+    capture.index = {
+      valueCount: capture.segment.valueCount,
+      leafCount: capture.segment.leafCount,
+      truncated: capture.segment.truncated,
+      numeric: capture.segment.numeric
+    };
+  }
   const CAPTURE_DOMAINS_KEY = "avm:captureDomains";
   const CAPTURE_URL_EXCLUSIONS_KEY = "avm:captureUrlExclusions";
   const observedDomains = new Set();
@@ -163,11 +219,15 @@
     if (!responseText) return;
 
     let json;
+    const parseStarted = performance.now();
     try {
       json = JSON.parse(responseText);
     } catch {
       return;
     }
+    metrics.parseMs += Math.round(performance.now() - parseStarted);
+    metrics.ingests++;
+    const responseHash = hashResponseText(responseText);
     if (json === null || typeof json !== "object") return;
 
     let parsedUrl;
@@ -197,7 +257,9 @@
       previous.observationCount++;
       const isLatestRequest = requestSequence == null || previous.requestSequence == null || requestSequence >= previous.requestSequence;
       if (isLatestRequest) {
-        const unchanged = sameJson(previous.json, json);
+        const unchanged = previous.responseHash != null
+          ? previous.responseHash === responseHash
+          : sameJson(previous.json, json);
         responseChanged = !unchanged;
         Object.assign(previous, {
           status: Number(raw.status) || 0,
@@ -209,10 +271,13 @@
           requestSequence: requestSequence == null ? previous.requestSequence : requestSequence,
           snapshotObservationCount: unchanged ? previous.snapshotObservationCount + 1 : 1,
           json: unchanged ? previous.json : json,
-          mockMap: raw.mockMap && typeof raw.mockMap === "object" ? raw.mockMap : null,
-          index: unchanged ? previous.index : AVM.buildIndex(json)
+          responseHash,
+          mockMap: raw.mockMap && typeof raw.mockMap === "object" ? raw.mockMap : null
         });
-        if (responseChanged) searchDirty = true;
+        if (responseChanged) {
+          upsertCaptureSegment(previous);
+          invalidateRecordContext(previous.id);
+        }
         const index = captures.indexOf(previous);
         if (index !== captures.length - 1) {
           captures.splice(index, 1);
@@ -237,33 +302,28 @@
         operationName: typeof raw.operationName === "string" && raw.operationName ? raw.operationName : null,
         requestBody: typeof raw.requestBody === "string" ? raw.requestBody : null,
         json,
+        responseHash,
         mockMap: raw.mockMap && typeof raw.mockMap === "object" ? raw.mockMap : null,
-        index: null
+        index: null,
+        segment: null
       };
-      capture.index = AVM.buildIndex(json);
       captures.push(capture);
       captureById.set(capture.id, capture);
       if (requestKey) captureByRequestKey.set(requestKey, capture);
 
-      let evicted = false;
+      upsertCaptureSegment(capture);
       while (captures.length > MAX_CAPTURES) {
         const old = captures.shift();
         captureById.delete(old.id);
         if (old.requestKey && captureByRequestKey.get(old.requestKey) === old) {
           captureByRequestKey.delete(old.requestKey);
         }
-        evicted = true;
+        if (searchIndex && searchIndex.segments) AVM.removeSegmentIndex(searchIndex, old.id);
+        invalidateRecordContext(old.id);
       }
-
-      if (evicted || searchDirty || !searchIndex) {
-        searchDirty = true;
-      } else {
-        AVM.appendToSearchIndex(searchIndex, capture);
-      }
+      searchVersion = searchIndex ? searchIndex.version || 0 : searchVersion;
     }
 
-    recordContextCache.clear();
-    elementMatchCache = new WeakMap();
     if (responseChanged && inspectOn) {
       lastDrawerInfo = null;
       if (ui && ui.drawer) ui.drawer.hidden = true;
@@ -329,8 +389,8 @@
         if (capture.requestKey) captureByRequestKey.set(capture.requestKey, capture);
       }
       recordContextCache.clear();
-      searchIndex = null;
-      searchDirty = true;
+      searchIndex = AVM.createSegmentedIndex(retained);
+      searchVersion = searchIndex.version || 0;
     }
     if (!removedCaptures && !removedPins) return;
 
@@ -436,8 +496,8 @@
     const numbers = [];
     const seen = new Set();
     for (let i = captures.length - 1; i >= 0 && numbers.length < 6000; i--) {
-      const index = captures[i].index || (captures[i].index = AVM.buildIndex(captures[i].json));
-      for (const key of index.numeric.keys()) {
+      if (!captures[i].segment) upsertCaptureSegment(captures[i]);
+      for (const key of captures[i].segment.numeric.keys()) {
         const num = Number(key);
         if (Number.isFinite(num) && !seen.has(num)) {
           seen.add(num);
@@ -554,11 +614,7 @@
 
 
   function getSearchIndex() {
-    if (searchDirty || !searchIndex) {
-      searchIndex = AVM.createSearchIndex(captures);
-      searchDirty = false;
-    }
-    return searchIndex;
+    return ensureSearchIndex();
   }
 
   // ---------------------------------------------------------------------------
@@ -573,6 +629,12 @@
   let marks = [];
   let observer = null;
   let rescanTimer = 0;
+  let dirtyTimer = 0;
+  let scanTimer = 0;
+  let scanGeneration = 0;
+  let scanInFlight = false;
+  let registeredElements = new Set();
+  let pendingDirtyElements = new Set();
   let layoutRaf = 0;
   let host = null;
   let shadow = null;
@@ -597,16 +659,34 @@
     const primary = getCapture(pin.captureId);
     const capture = (primary && matchesIdentity(primary) ? primary : null) || captures.find(matchesIdentity);
     if (!capture) return null;
-    const hit = AVM.findMatches(String(pin.value), AVM.createSearchIndex([capture]), {
+    const hit = AVM.findMatches(String(pin.value), capture.segment || AVM.buildSegmentIndex(capture), {
       mode: "inspect",
       maxResults: 100
     }).find((m) => m.path === pin.path);
     if (!hit) return null;
-    const ranked = AVM.rankMatches([hit], { pageUrl: location.href, contextText, visibleText });
+    const ranked = AVM.rankMatches([hit], { pageUrl: location.href, contextText, visibleText, rankerVersion: metrics.rankerVersion });
     attachRecordContext(ranked);
     ranked[0].pageText = visibleText;
     ranked[0].pinned = true;
     return ranked[0];
+  }
+
+  // Pins are created from a full inspected text (e.g. select-text "Maya Chen") but
+  // later hover/click inspection may only produce a token ("Maya"). Fall back to a
+  // same-context pin whose stored text/value matches this token, not just the exact key.
+  function findPin(pinKey, text, contextText) {
+    const exact = pins.get(pinKey);
+    if (exact) return exact;
+    const wanted = AVM.normalizeText(text).toLowerCase();
+    if (!wanted) return null;
+    for (const pin of pins.values()) {
+      if (!pin || pin.contextText !== contextText) continue;
+      const pinnedText = AVM.normalizeText(pin.text || "").toLowerCase();
+      if (pinnedText && (pinnedText === wanted || pinnedText.startsWith(wanted + " ") || wanted.startsWith(pinnedText + " "))) return pin;
+      const pinnedValue = AVM.normalizeText(pin.value == null ? "" : pin.value).toLowerCase();
+      if (pinnedValue && pinnedValue === wanted) return pin;
+    }
+    return null;
   }
 
   function savePin(pinKey, pin) {
@@ -1151,13 +1231,18 @@ code, pre { font-family: var(--mono); }
       startMarkObserver();
       scanPage();
     } else {
-      stopMarkObserver();
+      // Keep the observer: it also invalidates the hover context cache while inspecting.
+      if (dirtyTimer) { clearTimeout(dirtyTimer); dirtyTimer = 0; }
+      pendingDirtyElements.clear();
       clearMarks();
     }
     updateBanner();
   }
 
   function clearMarks() {
+    scanGeneration++;
+    scanInFlight = false;
+    if (scanTimer) { clearTimeout(scanTimer); scanTimer = 0; }
     for (const mark of marks) {
       mark.box.remove();
       mark.badge.remove();
@@ -1220,19 +1305,49 @@ code, pre { font-family: var(--mono); }
     return false;
   }
 
+  function runScanItems(items, generation, bestByElement, finish) {
+    let index = 0;
+    scanInFlight = true;
+    const step = () => {
+      if (generation !== scanGeneration || !inspectOn || !autoMarksOn) { scanInFlight = false; return; }
+      const deadline = performance.now() + 10;
+      while (index < items.length && performance.now() < deadline) {
+        const item = items[index++];
+        const match = findMatchesForElement(item.el, item.text, "annotate").matches[0];
+        if (!match) continue;
+        const previous = bestByElement.get(item.el);
+        if (!previous || isBetterMatch(match, previous)) bestByElement.set(item.el, match);
+      }
+      if (index < items.length) { scanTimer = setTimeout(step, 0); return; }
+      scanInFlight = false;
+      finish(bestByElement);
+    };
+    step();
+  }
+
+  function createMarksFromBest(bestByElement) {
+    for (const [el, match] of bestByElement) {
+      if (marks.length >= MAX_MARKS) break;
+      if (marks.some((mark) => mark.el === el)) continue;
+      createMark(el, match);
+    }
+  }
+
   function scanPage() {
     if (!inspectOn || !ui || !autoMarksOn) return;
     clearMarks();
     if (!captures.length) return;
+    metrics.scans++;
 
     const root = document.body || document.documentElement;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    const bestByElement = new Map();
     const visibilityCache = new WeakMap();
     const isVisible = (el) => {
       if (!visibilityCache.has(el)) visibilityCache.set(el, isVisibleElement(el));
       return visibilityCache.get(el);
     };
+    const items = [];
+    registeredElements = new Set();
     let visited = 0;
     let candidates = 0;
     let node;
@@ -1243,10 +1358,8 @@ code, pre { font-family: var(--mono); }
       const text = AVM.normalizeText(node.nodeValue);
       if (!text || text.length > 400) continue;
       candidates++;
-      const match = findMatchesForElement(el, text, "annotate").matches[0];
-      if (!match) continue;
-      const previous = bestByElement.get(el);
-      if (!previous || isBetterMatch(match, previous)) bestByElement.set(el, match);
+      items.push({ el, text });
+      if (registeredElements.size < 6000) registeredElements.add(el);
     }
 
     const fields = document.querySelectorAll("input, textarea, select");
@@ -1254,19 +1367,97 @@ code, pre { font-family: var(--mono); }
     for (const field of fields) {
       if (++fieldCount > MAX_FIELDS) break;
       if (isSkippedTree(field.parentElement) || !isVisible(field)) continue;
-      const values = collectElementTexts(field);
-      for (const value of values) {
-        const match = findMatchesForElement(field, value, "annotate").matches[0];
-        if (!match) continue;
-        const previous = bestByElement.get(field);
-        if (!previous || isBetterMatch(match, previous)) bestByElement.set(field, match);
-      }
+      if (registeredElements.size < 6000) registeredElements.add(field);
+      for (const value of collectElementTexts(field)) items.push({ el: field, text: value });
     }
 
-    for (const [el, match] of bestByElement) {
-      if (marks.length >= MAX_MARKS) break;
-      createMark(el, match);
+    const generation = ++scanGeneration;
+    runScanItems(items, generation, new Map(), createMarksFromBest);
+  }
+
+  function addSubtreeElements(rootEl, dirty, expandRow) {
+    if (!rootEl || rootEl.nodeType !== 1) {
+      const parent = rootEl && rootEl.parentElement;
+      if (parent && !(host && (parent === host || host.contains(parent)))) dirty.add(parent);
+      return;
     }
+    if (host && (rootEl === host || host.contains(rootEl))) return;
+    dirty.add(rootEl);
+    if (rootEl.querySelectorAll && typeof document.createTreeWalker === "function") {
+      const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+      let visited = 0;
+      let node;
+      while ((node = walker.nextNode()) && visited++ < 500) {
+        if (node.parentElement) dirty.add(node.parentElement);
+      }
+      for (const field of rootEl.querySelectorAll("input, textarea, select")) dirty.add(field);
+    }
+    if (expandRow && rootEl.closest) {
+      const row = rootEl.closest("tr, [role='row']");
+      if (row && row !== rootEl) addSubtreeElements(row, dirty, false);
+    }
+  }
+
+  function collectDirtyItems(dirtyEls) {
+    const items = [];
+    const seen = new Set();
+    const push = (el, text) => {
+      if (!el || !text) return;
+      if (!seen.has(el)) { seen.add(el); elementMatchCache.delete(el); contextCache.delete(el); }
+      items.push({ el, text });
+    };
+    for (const el of dirtyEls) {
+      if (!el || el.nodeType !== 1 || !el.isConnected) continue;
+      if (el.matches && el.matches("input, textarea, select")) {
+        for (const value of collectElementTexts(el)) push(el, value);
+        continue;
+      }
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let node;
+      let count = 0;
+      while ((node = walker.nextNode()) && count++ < 120) {
+        const text = AVM.normalizeText(node.nodeValue);
+        if (text && text.length <= 400 && node.parentElement) push(node.parentElement, text);
+      }
+      if (el.querySelectorAll) {
+        for (const field of el.querySelectorAll("input, textarea, select")) {
+          for (const value of collectElementTexts(field)) push(field, value);
+        }
+      }
+    }
+    return items;
+  }
+
+  function rescanDirtyElements() {
+    if (!inspectOn || !autoMarksOn) { pendingDirtyElements.clear(); return; }
+    if (scanInFlight || pendingDirtyElements.size > 800) {
+      pendingDirtyElements.clear();
+      scanPage();
+      return;
+    }
+    if (!pendingDirtyElements.size || !captures.length) { pendingDirtyElements.clear(); return; }
+    metrics.incrementalScans++;
+    const dirty = new Set(pendingDirtyElements);
+    pendingDirtyElements.clear();
+    marks = marks.filter((mark) => {
+      if (!dirty.has(mark.el)) return true;
+      mark.box.remove();
+      mark.badge.remove();
+      return false;
+    });
+    const items = collectDirtyItems(dirty);
+    for (const item of items) registeredElements.add(item.el);
+    const generation = ++scanGeneration;
+    runScanItems(items, generation, new Map(), createMarksFromBest);
+  }
+
+  function scheduleDirtyRescan(delay) {
+    if (!inspectOn || !autoMarksOn) return;
+    if (dirtyTimer) clearTimeout(dirtyTimer);
+    dirtyTimer = setTimeout(() => {
+      dirtyTimer = 0;
+      rescanDirtyElements();
+    }, delay);
   }
 
   function scheduleRescan(delay) {
@@ -1281,22 +1472,49 @@ code, pre { font-family: var(--mono); }
   function onFieldValueChange(event) {
     if (!inspectOn || !autoMarksOn) return;
     const target = event.target;
-    if (target instanceof Element && target.matches("input, textarea, select")) scheduleRescan(180);
-  }
-
-  function onDomMutations(mutations) {
-    if (!inspectOn || !autoMarksOn) return;
-    for (const mutation of mutations) {
-      const target = mutation.target;
-      if (host && (target === host || host.contains(target))) continue;
-      elementMatchCache = new WeakMap();
-      scheduleRescan(180);
-      return;
+    if (target instanceof Element && target.matches("input, textarea, select")) {
+      elementMatchCache.delete(target);
+      contextCache.delete(target);
+      pendingDirtyElements.add(target);
+      scheduleDirtyRescan(180);
     }
   }
 
+  function onDomMutations(mutations) {
+    if (!inspectOn) return;
+    if (!autoMarksOn) {
+      // Hover-only mode: cheap invalidation (no subtree walks) so cached
+      // context/matches for the mutated element are recomputed lazily.
+      for (const mutation of mutations) {
+        const target = mutation.target;
+        if (host && (target === host || host.contains(target))) continue;
+        contextCache = new WeakMap();
+        const el = target && target.nodeType === 1 ? target : target && target.parentElement;
+        if (el) elementMatchCache.delete(el);
+      }
+      return;
+    }
+    const dirty = new Set();
+    for (const mutation of mutations) {
+      const nodes = [mutation.target];
+      if (mutation.type === "childList") nodes.push(...mutation.addedNodes, ...mutation.removedNodes);
+      for (const node of nodes) {
+        const el = node && node.nodeType === 1 ? node : node && node.parentElement;
+        if (el) addSubtreeElements(el, dirty, true);
+      }
+    }
+    if (!dirty.size) return;
+    contextCache = new WeakMap();
+    for (const el of dirty) {
+      elementMatchCache.delete(el);
+      if (registeredElements.size < 12000) registeredElements.add(el);
+      if (autoMarksOn) pendingDirtyElements.add(el);
+    }
+    if (autoMarksOn) scheduleDirtyRescan(180);
+  }
+
   function startMarkObserver() {
-    if (!inspectOn || !autoMarksOn || observer) return;
+    if (!inspectOn || observer) return;
     observer = new MutationObserver(onDomMutations);
     observer.observe(document.documentElement, {
       childList: true,
@@ -1310,6 +1528,12 @@ code, pre { font-family: var(--mono); }
   }
 
   function stopMarkObserver() {
+    scanGeneration++;
+    scanInFlight = false;
+    if (scanTimer) { clearTimeout(scanTimer); scanTimer = 0; }
+    if (dirtyTimer) { clearTimeout(dirtyTimer); dirtyTimer = 0; }
+    pendingDirtyElements.clear();
+    registeredElements = new Set();
     if (observer) {
       observer.disconnect();
       observer = null;
@@ -1337,6 +1561,10 @@ code, pre { font-family: var(--mono); }
 
 
   function collectElementContext(el) {
+    if (!el) return "";
+    const cachedContext = contextCache.get(el);
+    if (cachedContext != null) return cachedContext;
+    metrics.contextComputations++;
     const parts = [];
     const seen = new Set();
     const add = (value) => {
@@ -1370,7 +1598,9 @@ code, pre { font-family: var(--mono); }
       }
     }
 
-    return parts.join(" ");
+    const result = parts.join(" ");
+    contextCache.set(el, result);
+    return result;
   }
   // ---------------------------------------------------------------------------
   // Hover + click inspection
@@ -1628,25 +1858,30 @@ code, pre { font-family: var(--mono); }
     const focusElement = focus && (focus.nodeType === Node.ELEMENT_NODE ? focus : focus.parentElement);
     const pinContext = collectElementContext(anchorElement || focusElement);
     const pinKey = hashKey(searchText, pinContext);
+    const queryStats = {};
     const rawMatches = AVM.findMatches(searchText, getSearchIndex(), {
       mode: "inspect",
       maxResults: 24,
-      maxTextLength: 600
+      maxTextLength: 600,
+      stats: queryStats
     });
+    metrics.queries++; metrics.hitsExamined += queryStats.hitsExamined || 0;
     attachRecordContext(rawMatches);
     const rankedMatches = AVM.rankMatches(rawMatches, {
       pageUrl: location.href,
       contextText: pinContext,
-      visibleText: searchText
+      visibleText: searchText,
+      rankerVersion: metrics.rankerVersion
     });
     for (const match of rankedMatches) match.pageText = searchText;
     const matches = AVM.groupMatchesBySource(rankedMatches);
-    const pin = pins.get(pinKey);
+    const pin = findPin(pinKey, searchText, pinContext);
     const pinnedMatch = pin ? resolvePinnedMatch(pin, pinContext, searchText) : null;
     renderDrawer({
       texts: [searchText],
       matches: pinnedMatch ? [pinnedMatch] : matches,
       total: pinnedMatch ? 1 : matches.length,
+      contextText: pinContext,
       selection: true,
       pinKey,
       pinned: !!pinnedMatch,
@@ -1704,9 +1939,11 @@ code, pre { font-family: var(--mono); }
     const index = getSearchIndex();
     const byKey = new Map();
     for (const text of texts) {
-      const rawMatches = AVM.findMatches(text, index, { mode: matchMode, maxResults: 24, maxTextLength: 600 });
+      const queryStats = {};
+      const rawMatches = AVM.findMatches(text, index, { mode: matchMode, maxResults: 24, maxTextLength: 600, stats: queryStats });
+      metrics.queries++; metrics.hitsExamined += queryStats.hitsExamined || 0;
       attachRecordContext(rawMatches);
-      const ranked = AVM.rankMatches(rawMatches, { pageUrl: location.href, contextText, visibleText: text });
+      const ranked = AVM.rankMatches(rawMatches, { pageUrl: location.href, contextText, visibleText: text, rankerVersion: metrics.rankerVersion });
       for (const match of ranked) {
         match.pageText = text;
         const key = JSON.stringify([match.captureId, match.path]);
@@ -1733,27 +1970,27 @@ code, pre { font-family: var(--mono); }
     const texts = textOverride === undefined ? collectElementTexts(el) : [textOverride];
     const matchMode = mode || "inspect";
     const cached = elementMatchCache.get(el);
-    const useCached = cached && cached.mode === matchMode && sameTextList(cached.texts, texts);
+    const useCached = cached && cached.mode === matchMode && cached.version === searchVersion && sameTextList(cached.texts, texts);
     const contextText = useCached ? cached.contextText : collectElementContext(el);
     const pinKey = useCached ? cached.pinKey : hashKey(texts[0], contextText);
     if (useCached) {
       if (matchMode === "inspect") {
-        const pin = pins.get(pinKey);
+        const pin = findPin(pinKey, texts[0], contextText);
         if (pin) {
           const pinnedMatch = resolvePinnedMatch(pin, contextText, texts[0]);
-          if (pinnedMatch) return { texts, matches: [pinnedMatch], unpinnedMatches: cached.result.matches, pinKey, pinned: true };
+          if (pinnedMatch) return { texts, matches: [pinnedMatch], unpinnedMatches: cached.result.matches, pinKey, pinned: true, contextText };
         }
       }
       return cached.result;
     }
     const matches = computeMatches(texts, contextText, matchMode);
-    const result = { texts, matches, pinKey };
-    elementMatchCache.set(el, { contextText, texts, result, mode: matchMode, pinKey });
+    const result = { texts, matches, pinKey, contextText };
+    elementMatchCache.set(el, { contextText, texts, result, mode: matchMode, pinKey, version: searchVersion });
     if (matchMode === "inspect") {
-      const pin = pins.get(pinKey);
+      const pin = findPin(pinKey, texts[0], contextText);
       if (pin) {
         const pinnedMatch = resolvePinnedMatch(pin, contextText, texts[0]);
-        if (pinnedMatch) return { texts, matches: [pinnedMatch], unpinnedMatches: matches, pinKey, pinned: true };
+        if (pinnedMatch) return { texts, matches: [pinnedMatch], unpinnedMatches: matches, pinKey, pinned: true, contextText };
       }
     }
     return result;
@@ -1772,7 +2009,7 @@ code, pre { font-family: var(--mono); }
     clearPendingHover();
     const textPart = Number.isFinite(x) && Number.isFinite(y) ? textPartAtPoint(el, x, y) : null;
     const result = findMatchesForElement(el, textPart && textPart.text ? textPart.text : undefined);
-    renderDrawer({ texts: result.texts, matches: result.matches, total: result.matches.length, pinKey: result.pinKey, pinned: result.pinned });
+    renderDrawer({ texts: result.texts, matches: result.matches, total: result.matches.length, pinKey: result.pinKey, pinned: result.pinned, contextText: result.contextText });
   }
 
   // ---------------------------------------------------------------------------
@@ -1952,7 +2189,10 @@ code, pre { font-family: var(--mono); }
       pinBtn.type = "button";
       pinBtn.title = "Force this UI value to resolve only to this API source (no data changes)";
       pinBtn.addEventListener("click", () => {
-        savePin(info.pinKey, { key: info.pinKey, captureId: match.captureId, path: match.path, value: match.value, url: match.url });
+        savePin(info.pinKey, {
+          key: info.pinKey, captureId: match.captureId, path: match.path, value: match.value, url: match.url,
+          text: (info.texts && info.texts[0]) || "", contextText: info.contextText || ""
+        });
         renderDrawer({
           ...info,
           matches: [match],
@@ -2248,7 +2488,9 @@ code, pre { font-family: var(--mono); }
             "d-rank-hint",
             ambiguous
               ? "Ambiguous value (" + sameValueCount + " candidates share the same value). Pin this source for an immediate 1-of-1 match, or mock this value to tag only that leaf in future responses (requires reload). Score is heuristic, not a probability."
-              : "Match type sets the score band; UI, JSON-path, request, and same-record context add points. Not a probability. Ties prefer longer values, then newer responses."
+              : metrics.rankerVersion === 2
+                ? "Scores combine match type with UI, JSON-path, request, same-record, and rarity context (clamped to 100). Not a probability. Ties prefer longer values, then newer responses."
+                : "Match type sets the score band; UI, JSON-path, request, and same-record context add points. Not a probability. Ties prefer longer values, then newer responses."
           )
         );
       }
@@ -2359,6 +2601,7 @@ code, pre { font-family: var(--mono); }
     ensureUi();
     postMockRules();
     attachListeners();
+    startMarkObserver();
   }
 
   function disableInspect() {
@@ -2397,7 +2640,7 @@ code, pre { font-family: var(--mono); }
     captureByRequestKey.clear();
     recordContextCache.clear();
     searchIndex = null;
-    searchDirty = true;
+    searchVersion++;
     elementMatchCache = new WeakMap();
 
     if (inspectOn) {
@@ -2412,6 +2655,7 @@ code, pre { font-family: var(--mono); }
   function buildState() {
     return {
       ok: true,
+      avmMetrics: metrics,
       inspectEnabled: inspectOn,
       responseCount: responseCount(),
 
@@ -2493,7 +2737,10 @@ code, pre { font-family: var(--mono); }
           sendResponse({ ok: false, reason: "Pinned path must resolve to a scalar value." });
           return;
         }
-        const pin = { key: pinKey, captureId: capture.id, path: message.path, value, url: capture.url };
+        const pin = {
+          key: pinKey, captureId: capture.id, path: message.path, value, url: capture.url,
+          text: (lastDrawerInfo.texts && lastDrawerInfo.texts[0]) || "", contextText: lastDrawerInfo.contextText || ""
+        };
         savePin(pinKey, pin);
         if (ui && !ui.drawer.hidden && lastDrawerInfo) {
           const match = resolvePinnedMatch(pin, "", lastDrawerInfo.texts[0] || String(value));

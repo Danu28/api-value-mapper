@@ -5,7 +5,8 @@
   "description": "Browser extension that maps UI values to the API responses and JSON paths they came from.",
   "scripts": {
     "demo": "node demo/server.mjs",
-    "test": "node --test test/matcher.test.mjs",
+    "test": "node --test test/matcher.test.mjs test/redesign.test.mjs",
+    "bench": "node test/bench.mjs",
     "test:e2e": "node test/e2e.mjs"
   }
 }

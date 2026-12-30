@@ -108,14 +108,24 @@
     return Number.isFinite(num) ? String(num) : cleaned;
   }
 
+  const tokenCache = new Map();
+  const comparableCache = new Map();
+  const requestFeaturesCache = new Map();
+
   function contextTokens(value) {
+    const cacheKey = String(value == null ? "" : value);
+    const cached = tokenCache.get(cacheKey);
+    if (cached) return cached.slice();
     const prepared = String(value == null ? "" : value)
       .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
       .toLowerCase();
     const tokens = prepared.match(/[a-z0-9]+/g) || [];
-    return tokens.filter(
+    const result = tokens.filter(
       (token) => !/^[0-9]+$/.test(token) && !/^v[0-9]+$/.test(token) && !NON_CONTEXT_WORDS.has(token)
     );
+    if (tokenCache.size >= 2048) tokenCache.clear();
+    tokenCache.set(cacheKey, result);
+    return result.slice();
   }
 
   function tokensMatch(left, right) {
@@ -144,6 +154,9 @@
   }
 
   function requestFeatures(rawUrl) {
+    const cacheKey = String(rawUrl || "");
+    const cachedFeatures = requestFeaturesCache.get(cacheKey);
+    if (cachedFeatures) return cachedFeatures;
     try {
       const parsed = new URL(String(rawUrl || ""));
       const pathValues = parsed.pathname.split("/").filter(Boolean).map(decodeUrlPart);
@@ -155,14 +168,23 @@
         queryKeyTokens.push(...contextTokens(key));
         urlValues.push(value);
       }
-      return { origin: parsed.origin, pathTokens, queryKeyTokens, urlValues };
+      const features = { origin: parsed.origin, pathTokens, queryKeyTokens, urlValues };
+      if (requestFeaturesCache.size >= 512) requestFeaturesCache.clear();
+      requestFeaturesCache.set(cacheKey, features);
+      return features;
     } catch {
       return { origin: "", pathTokens: [], queryKeyTokens: [], urlValues: [] };
     }
   }
 
   function comparableValue(value) {
-    return normalizeText(value).toLowerCase();
+    const cacheKey = String(value == null ? "" : value);
+    const cached = comparableCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const result = normalizeText(value).toLowerCase();
+    if (comparableCache.size >= 2048) comparableCache.clear();
+    comparableCache.set(cacheKey, result);
+    return result;
   }
 
   const IDENTITY_KEY_RE =
@@ -328,6 +350,16 @@
       /* page URL may be unavailable in matcher-only callers */
     }
 
+    const rankerV2 = opts.rankerVersion === 2 || opts.scoreMode === "v2";
+    const visibleComparable = comparableValue(opts.visibleText || "");
+    const contextComparable = comparableValue(opts.contextText || "");
+    const valueFrequency = new Map();
+    if (rankerV2) {
+      for (const match of matches || []) {
+        const key = comparableValue(match && match.value);
+        if (key) valueFrequency.set(key, (valueFrequency.get(key) || 0) + 1);
+      }
+    }
     const requestCache = new Map();
     const requestFor = (url) => {
       const key = String(url || "");
@@ -374,10 +406,8 @@
           if (!value) continue;
           const valueTokens = contextTokens(value);
           const valueComparable = comparableValue(value);
-          const visible = comparableValue(opts.visibleText || "");
-          const contextText = comparableValue(opts.contextText || "");
-          const exactInVisible = visible && valueComparable.length >= 2 && visible.indexOf(valueComparable) !== -1;
-          const exactInContext = !exactInVisible && contextText && valueComparable.length >= 2 && contextText.indexOf(valueComparable) !== -1;
+          const exactInVisible = visibleComparable && valueComparable.length >= 2 && visibleComparable.indexOf(valueComparable) !== -1;
+          const exactInContext = !exactInVisible && contextComparable && valueComparable.length >= 2 && contextComparable.indexOf(valueComparable) !== -1;
           const tokenOverlap = !exactInVisible && !exactInContext && valueTokens.length > 0 && overlapsContext(valueTokens, context);
           if (exactInVisible || exactInContext || tokenOverlap) {
             matchedFields++;
@@ -396,6 +426,30 @@
       let score = baseScore;
       let availablePoints = maxScore - baseScore;
       const creditedSignals = [];
+      if (rankerV2) {
+        const bases = { exact: 55, case: 42, substring: 28, numeric: 20 };
+        score = bases[match.matchType] == null ? 20 : bases[match.matchType];
+        for (const signal of scoreSignals) {
+          const scaled = Math.round(signal.points * (signal.priority <= 2 ? 2 : 1.5));
+          if (scaled <= 0) continue;
+          score += scaled;
+          creditedSignals.push({ label: signal.label, points: scaled });
+        }
+        const frequency = valueFrequency.get(comparableValue(match.value)) || 1;
+        if (frequency >= 8) score -= 14;
+        else if (frequency >= 4) score -= 8;
+        else if (frequency === 1 && match.matchType === "exact") {
+          score += 8;
+          creditedSignals.push({ label: "Rare value across captures", points: 8 });
+        }
+        const valueLength = String(match.value || "").length;
+        if (valueLength >= 12) {
+          score += 4;
+          creditedSignals.push({ label: "Specific long value", points: 4 });
+        }
+        score = Math.max(1, Math.min(100, score));
+        return Object.assign({}, match, { tier, score, scoreSignals: creditedSignals, rankerVersion: 2 });
+      }
       for (const signal of scoreSignals) {
         const points = Math.min(signal.points, availablePoints);
         if (points <= 0) continue;
@@ -408,6 +462,7 @@
     });
 
     ranked.sort((a, b) => {
+      if (rankerV2 && a.score !== b.score) return b.score - a.score;
       if (a.tier !== b.tier) return a.tier - b.tier;
       if (a.score !== b.score) return b.score - a.score;
       const aLength = String(a.value).length;
@@ -533,6 +588,87 @@
     return searchIndex;
   }
 
+  // Per-capture segment: one shared entry object per leaf, pushed into each map.
+  // Replacing/evicting one capture touches only its segment (see upsert/remove below).
+  function buildSegmentIndex(capture) {
+    const segment = {
+      captureId: capture && capture.id != null ? capture.id : null, capture,
+      exact: new Map(), lower: new Map(), numeric: new Map(), words: new Map(),
+      valueCount: 0, leafCount: 0, truncated: false, _json: capture ? capture.json : undefined
+    };
+    if (!capture || capture.json == null) return segment;
+    const leaves = flattenJson(capture.json);
+    segment.leafCount = leaves.length;
+    segment.truncated = leaves.length >= MAX_LEAVES;
+    for (const leaf of leaves) {
+      if (leaf.type === "boolean") continue;
+      const normalized = normalizeText(leaf.value);
+      if (!normalized || NOISE_VALUES.has(normalized.toLowerCase())) continue;
+      const entry = { capture, path: leaf.path, value: leaf.value, type: leaf.type };
+      segment.valueCount++;
+      pushToMap(segment.exact, normalized, entry);
+      pushToMap(segment.lower, normalized.toLowerCase(), entry);
+      const numericLeaf = leaf.type === "number" || (leaf.type === "string" && Number.isFinite(Number(normalized)));
+      if (numericLeaf) {
+        pushToMap(segment.numeric, canonicalNumber(normalized), entry);
+      } else if (leaf.type === "string") {
+        const seenNumbers = new Set();
+        NUM_RE.lastIndex = 0;
+        let numericMatch;
+        let numberCount = 0;
+        while ((numericMatch = NUM_RE.exec(normalized)) !== null && numberCount < 24) {
+          const canonical = canonicalNumber(numericMatch[1]);
+          if (!seenNumbers.has(canonical)) {
+            seenNumbers.add(canonical);
+            pushToMap(segment.numeric, canonical, entry);
+          }
+          numberCount++;
+        }
+        const parts = normalized.match(/[A-Za-z0-9]+(?:['’][A-Za-z0-9]+)*/g) || [];
+        if (parts.length > 1) {
+          const seenWords = new Set();
+          let wordCount = 0;
+          for (const part of parts) {
+            const word = part.toLowerCase();
+            if (word.length < 3 || PARTIAL_WORD_NOISE.has(word) || seenWords.has(word)) continue;
+            seenWords.add(word);
+            pushToMap(segment.words, word, entry);
+            if (++wordCount >= MAX_PARTIAL_WORDS_PER_VALUE) break;
+          }
+        }
+      }
+    }
+    return segment;
+  }
+
+  function createSegmentedIndex(captures) {
+    const index = { segments: new Map(), version: 0 };
+    for (const capture of captures || []) upsertSegmentIndex(index, capture);
+    return index;
+  }
+
+  function upsertSegmentIndex(index, capture) {
+    if (!index || !capture) return index;
+    const existing = capture.segment;
+    const segment = existing && existing._json === capture.json && existing.capture === capture
+      ? existing
+      : buildSegmentIndex(capture);
+    segment.capture = capture;
+    segment._json = capture.json;
+    capture.segment = segment;
+    const key = capture.id != null ? capture.id : capture;
+    index.segments.delete(key);
+    index.segments.set(key, segment);
+    index.version = (index.version || 0) + 1;
+    return index;
+  }
+
+  function removeSegmentIndex(index, captureId) {
+    if (!index || !index.segments) return index;
+    if (index.segments.delete(captureId)) index.version = (index.version || 0) + 1;
+    return index;
+  }
+
   function isAllowedValue(value, type, mode) {
     const normalized = normalizeText(value);
     if (!normalized || NOISE_VALUES.has(normalized.toLowerCase())) return false;
@@ -553,10 +689,24 @@
     const maxTextLength = opts.maxTextLength || MAX_TEXT_LENGTH;
     const text = normalizeText(rawText);
     if (!text || text.length > maxTextLength || !searchIndex) return [];
+    // Accept a legacy merged index, a segmented index, or a single segment.
+    const sources = searchIndex.segments
+      ? Array.from(searchIndex.segments.values()).reverse()
+      : searchIndex.exact
+        ? [searchIndex]
+        : [];
+    if (!sources.length) return [];
+    const stats = opts.stats && typeof opts.stats === "object" ? opts.stats : null;
+    const maxHitsPerPhase = opts.maxHitsExamined != null ? opts.maxHitsExamined : 4096;
+    let hitsExamined = 0;
+    let phaseHits = 0;
+    if (stats) { stats.hitsExamined = 0; stats.sources = sources.length; stats.hitBudgetExhausted = false; }
 
     const found = new Map();
 
-    const record = (hit, matchType, matchedText) => {
+    const record = (hit, matchType, matchedText, caseInsensitive) => {
+      if (phaseHits >= maxHitsPerPhase) { if (stats) stats.hitBudgetExhausted = true; return false; }
+      phaseHits++; hitsExamined++;
       if (!hit || !isAllowedValue(hit.value, hit.type, mode)) return false;
       if (mode === "annotate") {
         if (matchType === "substring" && matchedText.length < 4) return false;
@@ -585,7 +735,7 @@
         value: hit.value,
         valueType: hit.type,
         matchType,
-        caseInsensitive: !!hit.caseInsensitive,
+        caseInsensitive: !!caseInsensitive || !!hit.caseInsensitive,
         matchedText,
         tier,
         _valueLength: valueLength
@@ -606,19 +756,27 @@
     const lookupCandidate = (candidate, exactType, caseType, allowCase) => {
       if (!candidate) return 0;
       let recorded = 0;
-      const exactHits = searchIndex.exact.get(candidate);
-      if (exactHits) {
-        for (const hit of exactHits) {
-          if (record(hit, exactType, candidate)) recorded++;
+      for (const source of sources) {
+        if (phaseHits >= maxHitsPerPhase) break;
+        const exactHits = source.exact.get(candidate);
+        if (exactHits) {
+          for (const hit of exactHits) {
+            if (phaseHits >= maxHitsPerPhase) break;
+            if (record(hit, exactType, candidate)) recorded++;
+          }
         }
       }
-      if (recorded === 0 && allowCase && searchIndex.lower) {
+      if (recorded === 0 && allowCase) {
         const lowerCandidate = candidate.toLowerCase();
         if (lowerCandidate !== candidate) {
-          const lowerHits = searchIndex.lower.get(lowerCandidate);
-          if (lowerHits) {
-            for (const hit of lowerHits) {
-              if (record(Object.assign({}, hit, { caseInsensitive: true }), caseType, candidate)) recorded++;
+          for (const source of sources) {
+            if (phaseHits >= maxHitsPerPhase) break;
+            const lowerHits = source.lower.get(lowerCandidate);
+            if (lowerHits) {
+              for (const hit of lowerHits) {
+                if (phaseHits >= maxHitsPerPhase) break;
+                if (record(hit, caseType, candidate, true)) recorded++;
+              }
             }
           }
         }
@@ -636,6 +794,7 @@
     }
 
     // 3) Multi-word fragments (n-grams) for labels like "Status: Active" or "John Doe · Admin".
+    phaseHits = 0;
     const tokens = text.split(" ");
     if (tokens.length > 1) {
       const rowLimit = tokens.length > MAX_TOKEN_ROWS ? 2 : Math.min(MAX_NGRAM_TOKENS, tokens.length);
@@ -652,15 +811,18 @@
     }
 
     // 4) A hovered word can be a fragment of a composite response string.
+    phaseHits = 0;
     const partialCandidate = stripEdgePunctuation(text);
-    if (partialCandidate.length >= 3 && partialCandidate.indexOf(" ") === -1 && searchIndex.words) {
-      const wordHits = searchIndex.words.get(partialCandidate.toLowerCase());
-      if (wordHits) {
-        for (const hit of wordHits) record(hit, "substring", partialCandidate);
+    if (partialCandidate.length >= 3 && partialCandidate.indexOf(" ") === -1) {
+      for (const source of sources) {
+        if (phaseHits >= maxHitsPerPhase) break;
+        const wordHits = source.words.get(partialCandidate.toLowerCase());
+        if (wordHits) for (const hit of wordHits) record(hit, "substring", partialCandidate);
       }
     }
 
     // 5) Formatted numbers (currency, thousands separators): "$1,249.50" -> 1249.5.
+    phaseHits = 0;
     NUM_RE.lastIndex = 0;
     let numericLookups = 0;
     let match;
@@ -671,12 +833,14 @@
       const digits = canonical.replace(/^-/, "");
       if (digits.length < (mode === "annotate" ? 2 : 1)) continue;
       numericLookups++;
-      const hits = searchIndex.numeric.get(canonical);
-      if (hits) {
-        for (const hit of hits) record(hit, "numeric", raw);
+      for (const source of sources) {
+        if (phaseHits >= maxHitsPerPhase) break;
+        const hits = source.numeric.get(canonical);
+        if (hits) for (const hit of hits) record(hit, "numeric", raw);
       }
     }
 
+    if (stats) stats.hitsExamined = hitsExamined;
     const results = Array.from(found.values());
     results.sort((a, b) => {
       if (a.tier !== b.tier) return a.tier - b.tier;
@@ -709,6 +873,10 @@
     buildIndex,
     createSearchIndex,
     appendToSearchIndex,
+    buildSegmentIndex,
+    createSegmentedIndex,
+    upsertSegmentIndex,
+    removeSegmentIndex,
     findMatches,
     rankMatches,
     groupMatchesBySource,
