@@ -33,7 +33,16 @@
     },
     {
       "matches": ["http://*/*", "https://*/*"],
-      "js": ["src/matcher.js", "src/content.js"],
+      "js": [
+        "src/matcher.js",
+        "src/content-capture.js",
+        "src/content-helpers.js",
+        "src/content-style.js",
+        "src/content-scan.js",
+        "src/content-inspect.js",
+        "src/content-drawer.js",
+        "src/content.js"
+      ],
       "run_at": "document_start",
       "all_frames": false
     }

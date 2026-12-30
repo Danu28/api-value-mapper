@@ -66,8 +66,8 @@ The demo exercises five data sources: `fetch` JSON, filtered `fetch` via query s
 ## How matching works
 
 1. `extension/src/injected.js` runs in the page's main world at `document_start` and wraps `fetch` / `XMLHttpRequest` (responses are cloned/observed; page behavior is unchanged unless a scoped mock rule matches that response URL and leaf). JSON bodies up to 600 KB are posted to the isolated content script via `window.postMessage`.
-   With a scoped mock rule, `extension/src/mock.js` transforms only the matching leaf in the MAIN world before the page reads it, using a rule-specific token; original values are sent alongside the capture as `mockMap` for provenance. Rule creation stays in the MAIN world (via `postMessage`); `extension/src/content.js` persists the rule list and shows pin/mock controls.
-2. `extension/src/content.js` stores up to 150 latest snapshots per document. Repeated calls with a complete matching method, full URL, and request-body identity replace the snapshot and increment its response count; each current snapshot is indexed once with `extension/src/matcher.js` (`data.orders[2].customer.name` style paths). Request bodies that cannot be identified safely remain separate. The popup's persisted domain allowlist and URL-path exclusions are applied before capture storage and indexing; unchecked domains and paths' current snapshots are removed. URL filters use the hostname plus pathname, so query-string variants share a filter.
+   With a scoped mock rule, `extension/src/mock.js` transforms only the matching leaf in the MAIN world before the page reads it, using a rule-specific token; original values are sent alongside the capture as `mockMap` for provenance. Rule creation stays in the MAIN world (via `postMessage`); `extension/src/content-capture.js` persists the rule list; the content-script UI parts show pin/mock controls.
+2. `extension/src/content-capture.js` stores up to 150 latest snapshots per document. Repeated calls with a complete matching method, full URL, and request-body identity replace the snapshot and increment its response count; each current snapshot is indexed once with `extension/src/matcher.js` (`data.orders[2].customer.name` style paths). Request bodies that cannot be identified safely remain separate. The popup's persisted domain allowlist and URL-path exclusions are applied before capture storage and indexing; unchecked domains and paths' current snapshots are removed. URL filters use the hostname plus pathname, so query-string variants share a filter.
 3. Select mode extracts the word or currency/number token under the pointer; **Select text** searches a manually dragged phrase. **Auto marks** optionally scans visible text and input values (up to 12,000 text nodes, 900 candidates, and 250 marks), tracks text/visibility changes, and rescans fields on input/change while enabled. All modes use the same local matcher and 1–100 heuristic score. By default match ordering combines match type (exact → case-insensitive → fragment → formatted number as a base weight, not a hard wall) with page-origin, UI-label/JSON-path, route, non-sensitive query context, same-record fields in nearby UI context, and a rarity penalty for values repeated across many captures. Legacy ordering (match type first, then the same context signals inside non-overlapping bands) is available via the ranker fallback above. Lookups run over per-capture index segments with a bounded number of hits examined per query phase, so replacing or evicting one response never rebuilds the whole index; Auto marks rescans only mutated subtrees in time slices, and repeated responses are deduplicated by a response-text hash. Local counters (ingests, parse/index time, queries, hits examined, scans) are exposed as `window.__avmDebug.metrics` in the content script. The score is a ranking aid, not a probability.
 4. `extension/src/background.js` only maintains the toolbar badge; the popup talks to the active tab's content script directly.
 
@@ -110,7 +110,13 @@ extension/
     injected.js      MAIN-world fetch/XHR wrappers + opt-in response mocking (page context)
     mock.js          pure type-preserving unique-value transform (shared across worlds and Node)
     matcher.js       JSON flattening, value index, matching/ranking (shared with unit tests)
-    content.js       capture store, overlay marks, hover tooltip, drawer, popup messaging
+    content.js       lifecycle bootstrap, popup messaging (final content-script part)
+    content-capture.js  capture storage/indexing, capture filters, mock/pin session state
+    content-helpers.js  shared UI state references and small formatting/element helpers
+    content-style.js    Shadow-DOM stylesheet for the in-page UI
+    content-scan.js     Shadow-DOM UI construction, Auto marks scanning, mutation observer
+    content-inspect.js  hover/click inspection and match computation
+    content-drawer.js   details drawer rendering and drag/resize
     background.js    toolbar badge
     popup.html/.css/.js  capture list, inspect toggle, clear
   icons/             generated PNG icons
