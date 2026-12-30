@@ -209,19 +209,62 @@ function renderMatchCard(match, capture, candidateNumber, candidateTotal, info) 
     const mockBtn = h("button", "copy-btn mock-rule-btn", existingRule ? "Mocked · reload" : "Mock this value");
     mockBtn.type = "button";
     mockBtn.disabled = bulkMockInProgress || !spec || existingRule;
-    mockBtn.title = "Tag only this leaf in future responses (changes page data; reload to apply)";
+    mockBtn.title = "Tag only this leaf in future responses (changes page data; reload to apply). Leave the custom value empty for an auto-generated token.";
+    const customInput = h("input", "mock-custom-input");
+    customInput.type = "text";
+    customInput.autocomplete = "off";
+    customInput.spellcheck = false;
+    customInput.disabled = bulkMockInProgress || !spec || existingRule;
+    customInput.placeholder = typeof spec.value === "number"
+      ? "Custom value (optional), e.g. 10922"
+      : "Custom value (optional), e.g. Test User";
+    if (typeof spec.value === "number") customInput.inputMode = "decimal";
+    customInput.title = "Optional: type your own mock value, then click Mock this value. Leave empty to keep the auto-generated unique token.";
+    customInput.setAttribute("aria-label", "Optional custom mock value for " + match.path);
+    const customError = h("div", "mock-custom-error");
+    customError.hidden = true;
+    customError.setAttribute("role", "alert");
+    const showCustomError = (message) => {
+      customError.textContent = message;
+      customError.hidden = false;
+      customInput.setAttribute("aria-invalid", "true");
+      customInput.focus();
+    };
+    customInput.addEventListener("input", () => {
+      customError.hidden = true;
+      customInput.removeAttribute("aria-invalid");
+    });
+    customInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") mockBtn.click();
+    });
     mockBtn.addEventListener("click", async () => {
       if (bulkMockInProgress || !spec) return;
-      const created = await addMockRule(spec);
+      const raw = customInput.value.trim();
+      let specToUse = spec;
+      let usedCustom = false;
+      if (raw) {
+        if (typeof spec.value === "number") {
+          const num = Number(raw);
+          if (!Number.isFinite(num)) {
+            showCustomError("Enter a number for this numeric field, or clear the box to use the auto-generated value.");
+            return;
+          }
+          specToUse = { ...spec, customValue: num };
+        } else {
+          specToUse = { ...spec, customValue: raw };
+        }
+        usedCustom = true;
+      }
+      const created = await addMockRule(specToUse);
       updateBanner();
       renderDrawer({
         ...info,
         notice: created.ok
-          ? "Tagged " + match.path + " → " + formatValueDisplay({ value: created.rule.token, type: typeof created.rule.token }) + ". Reload the page or refresh data to see unique values across responses."
+          ? "Tagged " + match.path + " → " + formatValueDisplay({ value: created.rule.token, type: typeof created.rule.token }) + (usedCustom ? " (your custom value)." : " (auto-generated).") + " Reload the page or refresh data to see it across responses."
           : created.reason
       });
     });
-    actions.append(mockBtn);
+    actions.append(mockBtn, customInput, customError);
   }
   card.append(actions);
 

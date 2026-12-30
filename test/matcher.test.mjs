@@ -549,6 +549,41 @@ test("rules support different original values at the same response path", () => 
   assert.equal(taggedLiam.json.record.owner, liam.rule.token);
 });
 
+test("createRule honours an optional custom mock value and falls back to the default token", () => {
+  const url = "http://127.0.0.1/api/profile";
+  const state = AVM_MOCK.createMockState();
+  const custom = AVM_MOCK.createRule({ url, path: "data.user.name", value: "Maya Chen", customValue: "Test User" }, state);
+  assert.equal(custom.ok, true);
+  assert.equal(custom.rule.token, "Test User");
+  const applied = AVM_MOCK.applyRules({ data: { user: { name: "Maya Chen" } } }, { url, rules: [custom.rule] });
+  assert.equal(applied.json.data.user.name, "Test User");
+  assert.deepEqual(applied.map, { "data.user.name": "Maya Chen" });
+  // Empty / blank custom value keeps the auto-generated token behaviour.
+  const fallback = AVM_MOCK.createRule({ url, path: "data.user.name", value: "Liam Okafor", customValue: "  " }, state);
+  assert.equal(fallback.ok, true);
+  assert.match(fallback.rule.token, /^U\d{3}-Liam Okafor$/);
+  // Validation: type, sameness, length, and duplicate custom tokens are rejected.
+  assert.equal(AVM_MOCK.createRule({ url, path: "data.user.name", value: "Maya Chen", customValue: 42 }, state).ok, false);
+  assert.match(AVM_MOCK.createRule({ url, path: "data.user.name", value: "Maya Chen", customValue: "Maya Chen" }, state).reason, /must differ/);
+  assert.match(AVM_MOCK.createRule({ url, path: "data.user.name", value: "Maya Chen", customValue: "x".repeat(301) }, state).reason, /too long/);
+  assert.match(AVM_MOCK.createRule({ url, path: "data.user.name", value: "Other", customValue: "Test User" }, state).reason, /already used/);
+});
+
+test("createRule custom numeric mock values preserve integer/float type and uniqueness", () => {
+  const url = "http://127.0.0.1/api/orders";
+  const state = AVM_MOCK.createMockState();
+  const json = { data: { total: 1249.5, count: 4 } };
+  const floatRule = AVM_MOCK.createRule({ url, path: "data.total", value: 1249.5, existingNumbers: json, customValue: 999.99 }, state);
+  assert.equal(floatRule.ok, true);
+  assert.equal(floatRule.rule.token, 999.99);
+  const intRule = AVM_MOCK.createRule({ url, path: "data.count", value: 4, existingNumbers: json, customValue: 777 }, state);
+  assert.equal(intRule.ok, true);
+  assert.equal(intRule.rule.token, 777);
+  assert.match(AVM_MOCK.createRule({ url, path: "data.count", value: 4, existingNumbers: json, customValue: 1.5 }, state).reason, /whole number/);
+  assert.match(AVM_MOCK.createRule({ url, path: "data.total", value: 1249.5, existingNumbers: json, customValue: 4 }, state).reason, /already exists/);
+  assert.match(AVM_MOCK.createRule({ url, path: "data.total", value: 1249.5, existingNumbers: json, customValue: "999" }, state).reason, /must be a number/);
+});
+
 test("targeted rules produce a 1-of-1 exact match with other duplicates intact", () => {
   const url = "http://127.0.0.1/api/orders";
   const state = AVM_MOCK.createMockState();

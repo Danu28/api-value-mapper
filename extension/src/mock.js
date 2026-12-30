@@ -55,8 +55,9 @@
   }
 
   function createMockState(rules) {
-    const state = { prefixSeq: 0, numberSeq: 0, usedNumbers: new Set(), usedPrefixes: new Set() };
+    const state = { prefixSeq: 0, numberSeq: 0, usedNumbers: new Set(), usedPrefixes: new Set(), usedStrings: new Set() };
     for (const rule of rules || []) {
+      if (typeof rule.token === "string") state.usedStrings.add(rule.token);
       if (typeof rule.token === "string") {
         const match = /^U(\d{3})-/.exec(rule.token);
         if (match) {
@@ -98,6 +99,42 @@
       return { ok: false, reason: "Identifier-like field (" + lastKey(path) + ") is protected; it can break follow-up requests." };
     }
     const mockState = state || createMockState();
+    if (typeof mockState.usedStrings !== "object" || !mockState.usedStrings) mockState.usedStrings = new Set();
+    if (typeof value === "number" && rule.existingNumbers) {
+      collectNumbers(rule.existingNumbers, mockState.usedNumbers, 0);
+    }
+    // Optional user-supplied mock value: empty/absent keeps the auto-generated token.
+    const custom = rule.customValue;
+    const hasCustom = custom !== undefined && custom !== null && !(typeof custom === "string" && custom.trim() === "");
+    if (hasCustom) {
+      if (typeof custom !== typeof value) {
+        return { ok: false, reason: "Custom mock value must be a " + typeof value + " value to match the original field type." };
+      }
+      if (custom === value) {
+        return { ok: false, reason: "Custom mock value must differ from the original value (" + value + ")." };
+      }
+      if (typeof value === "string") {
+        if (custom.length > MAX_STRING_LENGTH) {
+          return { ok: false, reason: "Custom mock value is too long (max " + MAX_STRING_LENGTH + " characters)." };
+        }
+        if (mockState.usedStrings.has(custom)) {
+          return { ok: false, reason: "Custom mock value is already used by another mock rule." };
+        }
+        mockState.usedStrings.add(custom);
+        return { ok: true, rule: { url, path, value, token: custom } };
+      }
+      if (!Number.isFinite(custom)) {
+        return { ok: false, reason: "Custom mock value must be a finite number." };
+      }
+      if (Number.isInteger(value) && !Number.isInteger(custom)) {
+        return { ok: false, reason: "Custom mock value must be a whole number because the original value is an integer." };
+      }
+      if (mockState.usedNumbers.has(custom)) {
+        return { ok: false, reason: "Custom mock value " + custom + " already exists in captured responses; pick a value that is not already present so the match stays 1-of-1." };
+      }
+      mockState.usedNumbers.add(custom);
+      return { ok: true, rule: { url, path, value, token: custom } };
+    }
     if (typeof value === "string") {
       const normalized = normalizeText(value);
       if (!normalized || normalized.length > MAX_STRING_LENGTH || NOISE_VALUES.has(normalized.toLowerCase())) {
@@ -108,6 +145,7 @@
         prefix = "U" + String(++mockState.prefixSeq).padStart(3, "0");
       } while (mockState.usedPrefixes.has(prefix));
       mockState.usedPrefixes.add(prefix);
+      mockState.usedStrings.add(prefix + "-" + value);
       return { ok: true, rule: { url, path, value, token: prefix + "-" + value } };
     }
     if (rule.existingNumbers) {

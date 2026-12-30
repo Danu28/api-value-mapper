@@ -314,6 +314,16 @@ padding: 5px 10px; min-height: 28px; font-size: 11px; font-weight: 600; color: v
 .m-resp summary:focus-visible, .m-source-variants summary:focus-visible, .d-resize-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .copy-btn:hover { border-color: var(--accent); color: var(--accent); }
 .copy-btn.copied { color: var(--ok); border-color: var(--ok); }
+.mock-custom-input {
+flex: 1 1 170px; min-width: 0; min-height: 28px; padding: 5px 8px;
+border: 1px solid var(--border); border-radius: 6px;
+background: var(--bg); color: var(--fg); font: 11px/1.4 var(--mono);
+}
+.mock-custom-input::placeholder { color: var(--muted); font-family: var(--sans); }
+.mock-custom-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.mock-custom-input[aria-invalid="true"] { border-color: var(--err); }
+.mock-custom-input:disabled { opacity: .55; }
+.mock-custom-error { flex: 1 1 100%; color: var(--err); font-size: 11px; }
 .m-resp { margin-top: 8px; }
 .m-resp summary {
 font-size: 11px; font-weight: 600; color: var(--muted);
