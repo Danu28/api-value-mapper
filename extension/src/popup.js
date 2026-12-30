@@ -100,8 +100,8 @@
     els.toggle.disabled = !connected || state.busy;
     els.toggle.setAttribute("aria-checked", state.inspectEnabled ? "true" : "false");
     els.inspectDesc.textContent = state.inspectEnabled
-      ? "Active: hover a value and click for details. Clicks won't reach the page; press Esc or Stop to exit. Auto marks and Select text are in the banner."
-      : "Hover a value to preview, then click for details. Clicks won't reach the page until Esc or Stop. Auto marks and Select text are in the page banner.";
+      ? "Select mode is on. Hover a match and click for details. Page clicks are paused; press Esc or Stop to resume."
+      : "Turn on Select mode, then hover a value and click to trace its API source.";
     els.mockDesc.textContent =
       state.ruleCount + " mock rule" + (state.ruleCount === 1 ? "" : "s") +
       " · " + state.pinCount + " pinned source" + (state.pinCount === 1 ? "" : "s") +

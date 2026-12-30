@@ -835,6 +835,20 @@ code, pre { font-family: var(--mono); }
   font: 600 10px/1 var(--mono); padding: 2px 4px; border-radius: 3px;
   border: 1px solid var(--border); background: var(--bg); color: var(--muted);
 }
+.banner button:focus-visible, .d-close:focus-visible, .d-stop:focus-visible, .copy-btn:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+@media (max-width: 640px) {
+  .banner {
+    left: 8px; right: 8px; bottom: 8px; transform: none;
+    max-width: none; flex-wrap: wrap; justify-content: center;
+    padding: 8px; border-radius: 14px; white-space: normal;
+  }
+  .banner-text { flex: 1 1 calc(100% - 32px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .banner-dot { animation: none; }
+}
 .drawer {
   position: fixed; top: 12px; right: 12px; width: 390px;
   height: min(760px, calc(100vh - 24px));

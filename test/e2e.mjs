@@ -1136,7 +1136,7 @@ try {
   assert.equal(popupInfo.status, "");
   assert.equal(popupInfo.toggleDisabled, false);
   assert.equal(popupInfo.title, "Select mode");
-  assert.match(popupInfo.description, /Clicks won't reach the page until Esc or Stop/);
+  assert.match(popupInfo.description, /Turn on Select mode.*trace its API source/);
   assert.ok(Number(popupInfo.values) > 50, "expected indexed values > 50, got " + popupInfo.values);
   const popupShot = await popup.send("Page.captureScreenshot", { format: "png" });
   const popupShotPath = path.join(artifactsDir, "popup.png");
@@ -1257,10 +1257,10 @@ try {
       checked: document.getElementById("inspect-toggle").getAttribute("aria-checked"),
       description: document.getElementById("inspect-desc").textContent
     })`);
-    return info.checked === "true" && info.description.includes("Active:");
+    return info.checked === "true" && info.description.includes("Select mode is on.");
   }, 4000);
   assert.equal(popupToggled, true);
-  assert.match(await popup.evaluate(`document.getElementById("inspect-desc").textContent`), /press Esc or Stop to exit/);
+  assert.match(await popup.evaluate(`document.getElementById("inspect-desc").textContent`), /Page clicks are paused; press Esc or Stop to resume/);
   const hostAfterPopup = await page.evaluate(`!!document.querySelector("#avm-host")`);
   assert.equal(hostAfterPopup, true, "overlay should appear after popup toggle");
 
@@ -1271,7 +1271,7 @@ try {
     return state.inspectEnabled === false;
   }, 5000);
   await waitFor("popup instructions return to inactive state", async () => {
-    return (await popup.evaluate(`document.getElementById("inspect-desc").textContent.includes("Hover a value to preview")`));
+    return (await popup.evaluate(`document.getElementById("inspect-desc").textContent.includes("Turn on Select mode")`));
   }, 4000);
   const hostAfterOff = await page.evaluate(`document.querySelector("#avm-host") === null`);
   assert.equal(hostAfterOff, true, "overlay should be removed after popup toggle off");
@@ -1511,16 +1511,22 @@ try {
   const narrowLayout = await page.evaluate(`(() => {
     const sr = document.querySelector("#avm-host").shadowRoot;
     const rect = (el) => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom }; };
+    const banner = sr.querySelector(".banner");
+    banner.removeAttribute("style");
+    const bannerRect = banner.getBoundingClientRect();
     const drawer = sr.querySelector(".drawer").getBoundingClientRect();
     const action = sr.querySelector(".bulk-mock-btn");
     return {
       viewWidth: innerWidth, drawerLeft: drawer.left, drawerRight: drawer.right,
+      banner: { left: bannerRect.left, right: bannerRect.right, flexWrap: getComputedStyle(banner).flexWrap },
       action: { ...rect(action), scrollWidth: action.scrollWidth, clientWidth: action.clientWidth },
       result: rect(sr.querySelector(".bulk-mock-result")),
       reload: rect(sr.querySelector(".bulk-mock-reload"))
     };
   })()`);
   assert.ok(narrowLayout.drawerLeft >= 0 && narrowLayout.drawerRight <= narrowLayout.viewWidth, "drawer must remain within a narrow viewport");
+  assert.ok(narrowLayout.banner.left >= 0 && narrowLayout.banner.right <= narrowLayout.viewWidth, "Select toolbar must remain within a narrow viewport");
+  assert.equal(narrowLayout.banner.flexWrap, "wrap", "Select toolbar controls should wrap on narrow viewports");
   assert.ok(narrowLayout.action.scrollWidth <= narrowLayout.action.clientWidth, "bulk action text must wrap instead of overflow");
   assert.ok(narrowLayout.result.top >= narrowLayout.action.bottom, "narrow bulk result must not overlap the action");
   assert.ok(narrowLayout.reload.top >= narrowLayout.result.bottom, "narrow reload action must not overlap the result");
