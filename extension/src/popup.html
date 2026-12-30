@@ -31,7 +31,7 @@
           <span class="inspect-title">Scoped disambiguation</span>
           <span class="inspect-desc" id="mock-desc">0 mock rules · 0 pinned sources. Pin or mock an ambiguous value in the details panel.</span>
         </span>
-        <button id="mock-clear" class="link-btn" type="button" disabled>Clear</button>
+        <button id="mock-clear" class="link-btn" type="button" title="Remove all mock rules and pinned sources for this tab" disabled>Clear</button>
       </div>
 
       <section id="status" class="status" role="alert" hidden></section>
@@ -59,8 +59,12 @@
 
       <section class="list-head" id="list-head" hidden>
         <h2>Latest snapshots per request</h2>
-        <button id="clear-btn" class="link-btn" type="button">Clear</button>
+        <button id="clear-btn" class="link-btn" type="button" title="Forget every captured response in this tab">Clear</button>
       </section>
+
+      <div id="filter-row" class="filter-row" hidden>
+        <input id="capture-filter" type="search" placeholder="Filter by URL, method, or operation…" aria-label="Filter snapshots by URL, method, or operation" autocomplete="off" spellcheck="false" />
+      </div>
 
       <ul id="list" class="list"></ul>
       <p id="empty" class="empty" hidden></p>

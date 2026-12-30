@@ -7,6 +7,10 @@
   --accent: #2563eb;
   --ok: #059669;
   --err: #dc2626;
+  --method-get: #2563eb;
+  --method-post: #059669;
+  --method-warn: #b45309;
+  --method-delete: #dc2626;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
 }
 
@@ -20,6 +24,10 @@
     --accent: #60a5fa;
     --ok: #34d399;
     --err: #f87171;
+    --method-get: #60a5fa;
+    --method-post: #34d399;
+    --method-warn: #fbbf24;
+    --method-delete: #f87171;
   }
 }
 
@@ -118,6 +126,51 @@ main {
 .inspect-card[aria-checked="true"] {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 9%, var(--surface));
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.filter-row {
+  margin: 0 0 8px;
+}
+
+#capture-filter {
+  width: 100%;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+}
+
+#capture-filter::placeholder {
+  color: var(--muted);
+}
+
+#capture-filter:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-color: var(--accent);
+}
+
+.domain-list::-webkit-scrollbar,
+.list::-webkit-scrollbar {
+  width: 8px;
+}
+
+.domain-list::-webkit-scrollbar-thumb,
+.list::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .inspect-card,
+  .toggle-track,
+  .toggle-knob {
+    transition: none;
+  }
 }
 
 .scoped-card {
@@ -357,8 +410,21 @@ main {
   cursor: pointer;
 }
 
-.link-btn:hover {
+.link-btn:hover:not(:disabled) {
   background: var(--surface);
+}
+
+.link-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.cap {
+  transition: border-color 120ms ease;
+}
+
+.cap:hover {
+  border-color: var(--accent);
 }
 
 .list {
@@ -397,20 +463,20 @@ main {
 }
 
 .method-get {
-  color: #2563eb;
+  color: var(--method-get);
 }
 
 .method-post {
-  color: #059669;
+  color: var(--method-post);
 }
 
 .method-put,
 .method-patch {
-  color: #b45309;
+  color: var(--method-warn);
 }
 
 .method-delete {
-  color: #dc2626;
+  color: var(--method-delete);
 }
 
 .cap-url {

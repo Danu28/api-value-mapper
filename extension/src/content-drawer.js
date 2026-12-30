@@ -32,13 +32,13 @@ async function copyText(text, button) {
       ok = false;
     }
   }
-  if (ok && button) {
+  if (button) {
     const previous = button.textContent;
-    button.textContent = "Copied";
-    button.classList.add("copied");
+    button.textContent = ok ? "Copied" : "Copy failed";
+    button.classList.add(ok ? "copied" : "copy-failed");
     setTimeout(() => {
       button.textContent = previous;
-      button.classList.remove("copied");
+      button.classList.remove("copied", "copy-failed");
     }, 1200);
   }
 }
@@ -56,7 +56,7 @@ function buildJsonPreview(capture) {
 
 function renderMatchCard(match, capture, candidateNumber, candidateTotal, info) {
   const color = colorForCapture(match.captureId);
-  const card = h("article", "m-card");
+  const card = h("article", "m-card" + (candidateNumber === 1 ? " is-top" : ""));
   card.style.setProperty("--c", color);
   card.append(
     h(
@@ -99,6 +99,13 @@ function renderMatchCard(match, capture, candidateNumber, candidateTotal, info) 
     h("strong", "m-score-value", match.score + "/100")
   );
   card.append(score);
+  const scoreBar = h("div", "m-score-bar");
+  scoreBar.setAttribute("role", "img");
+  scoreBar.setAttribute("aria-label", "Heuristic score " + match.score + " of 100");
+  const scoreFill = h("span", "m-score-fill");
+  scoreFill.style.width = Math.max(0, Math.min(100, Number(match.score) || 0)) + "%";
+  scoreBar.append(scoreFill);
+  card.append(scoreBar);
   const scoreSignals = match.scoreSignals || [];
   card.append(
     h(

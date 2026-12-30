@@ -494,5 +494,9 @@ function updateBanner() {
   ui.bannerMarks.textContent = "Auto marks: " + (autoMarksOn ? "On" : "Off");
   ui.bannerMarks.setAttribute("aria-pressed", String(autoMarksOn));
   ui.bannerMock.textContent = "Rules: " + mockRules.length + " · Pins: " + pins.size;
+  ui.bannerMock.disabled = mockRules.length === 0 && pins.size === 0;
+  ui.bannerMock.title = ui.bannerMock.disabled
+    ? "No mock rules or pinned sources to clear"
+    : "Scoped mock rules and pinned sources; click to clear them";
 }
 

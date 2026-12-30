@@ -16,6 +16,8 @@
     statCaptures: $("stat-captures"),
     statValues: $("stat-values"),
     listHead: $("list-head"),
+    filterRow: $("filter-row"),
+    filter: $("capture-filter"),
     list: $("list"),
     clearBtn: $("clear-btn"),
     empty: $("empty")
@@ -35,7 +37,8 @@
     captureUrlExclusions: [],
     error: null,
     busy: false,
-    domainsBusy: false
+    domainsBusy: false,
+    filterText: ""
   };
 
   let lastSignature = "";
@@ -99,6 +102,10 @@
 
     els.toggle.disabled = !connected || state.busy;
     els.toggle.setAttribute("aria-checked", state.inspectEnabled ? "true" : "false");
+    els.toggle.setAttribute("aria-busy", state.busy ? "true" : "false");
+    if (document.activeElement !== els.filter && els.filter.value !== state.filterText) {
+      els.filter.value = state.filterText;
+    }
     els.inspectDesc.textContent = state.inspectEnabled
       ? "Select mode is on. Hover a match and click for details. Page clicks are paused; press Esc or Stop to resume."
       : "Turn on Select mode, then hover a value and click to trace its API source.";
@@ -201,7 +208,17 @@
 
     const ordered = captures.slice().sort((a, b) => (b.time || 0) - (a.time || 0));
     els.listHead.hidden = ordered.length === 0;
+    els.filterRow.hidden = ordered.length === 0;
     els.clearBtn.disabled = state.busy || ordered.length === 0;
+
+    const needle = state.filterText.trim().toLowerCase();
+    const visible = needle
+      ? ordered.filter((c) =>
+          [c.url, c.method, c.operationName, c.status].some((field) =>
+            String(field == null ? "" : field).toLowerCase().includes(needle)
+          )
+        )
+      : ordered;
 
     if (ordered.length === 0) {
       els.list.replaceChildren();
@@ -216,9 +233,16 @@
       return;
     }
 
+    if (visible.length === 0) {
+      els.list.replaceChildren();
+      els.empty.hidden = false;
+      els.empty.textContent = "No snapshots match \u201C" + state.filterText.trim() + "\u201D. Clear the filter to see all " + ordered.length + ".";
+      return;
+    }
+
     els.empty.hidden = true;
     const fragment = document.createDocumentFragment();
-    for (const capture of ordered) fragment.append(renderCapture(capture));
+    for (const capture of visible) fragment.append(renderCapture(capture));
     els.list.replaceChildren(fragment);
   }
 
@@ -422,6 +446,10 @@
   }
 
 
+  els.filter.addEventListener("input", () => {
+    state.filterText = els.filter.value;
+    render();
+  });
   els.toggle.addEventListener("click", toggleInspect);
   els.mockClear.addEventListener("click", clearScoped);
   els.clearBtn.addEventListener("click", clearCaptures);

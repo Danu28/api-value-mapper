@@ -80,10 +80,13 @@ font: 700 10px/1.5 var(--mono); padding: 0 5px; border-radius: 4px;
 background: var(--surface); border: 1px solid var(--border);
 color: var(--muted); letter-spacing: .02em; flex: none;
 }
-.method-get { color: #2563eb; }
-.method-post { color: #059669; }
+.method-get { color: var(--accent); }
+.method-post { color: var(--ok); }
 .method-put, .method-patch { color: #b45309; }
-.method-delete { color: #dc2626; }
+.method-delete { color: var(--err); }
+@media (prefers-color-scheme: dark) {
+.method-put, .method-patch { color: #fbbf24; }
+}
 .tt-url {
 flex: 1; min-width: 0; font: 12px/1.4 var(--mono); color: var(--fg);
 white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -128,6 +131,8 @@ border-radius: 999px; font-size: 11px; font-weight: 600;
 }
 .banner-text-select[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .banner-text-select:hover, .banner-marks:hover { background: var(--border); }
+.banner button:disabled { opacity: 0.55; cursor: default; }
+.banner button { min-height: 26px; }
 .banner-marks {
 border: 1px solid var(--border); background: var(--surface); padding: 3px 9px;
 border-radius: 999px; font-size: 11px; font-weight: 600;
@@ -155,6 +160,7 @@ outline: 2px solid var(--accent); outline-offset: 2px;
 }
 @media (prefers-reduced-motion: reduce) {
 .banner-dot { animation: none; }
+.drawer, .tooltip, .banner { animation: none; transition: none; }
 }
 .drawer {
 position: fixed; top: 12px; right: 12px; width: 390px;
@@ -183,7 +189,7 @@ font-size: 13px; font-weight: 700; flex: none;
 }
 .d-title { font-size: 13px; font-weight: 700; letter-spacing: .01em; }
 .d-close {
-width: 26px; height: 26px; border: 0; border-radius: 8px; background: transparent;
+width: 32px; height: 32px; border: 0; border-radius: 8px; background: transparent;
 color: var(--muted); font-size: 18px; line-height: 1; touch-action: manipulation;
 display: inline-flex; align-items: center; justify-content: center;
 }
@@ -198,7 +204,10 @@ content: ""; position: absolute; right: 4px; bottom: 4px; width: 8px; height: 8p
 border-right: 2px solid var(--muted); border-bottom: 2px solid var(--muted);
 }
 .d-resize-handle:hover::after, .d-resize-handle:focus-visible::after { border-color: var(--accent); }
-.d-body { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 16px; }
+.drawer { animation: avm-in 140ms ease-out; }
+.tooltip { animation: avm-in 120ms ease-out; }
+@keyframes avm-in { from { opacity: 0.6; } to { opacity: 1; } }
+.d-body { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 16px; scrollbar-width: thin; }
 .d-clicked {
 padding: 10px 12px; background: var(--surface);
 border: 1px solid var(--border); border-radius: 10px;
@@ -218,6 +227,9 @@ letter-spacing: .07em; color: var(--muted); margin-bottom: 8px;
 border: 1px solid var(--border); border-left: 3px solid var(--c);
 border-radius: 10px; padding: 10px 12px; background: var(--bg);
 }
+.m-card.is-top { box-shadow: 0 0 0 1px color-mix(in srgb, var(--c) 45%, transparent); }
+.m-score-bar { height: 4px; margin-top: 4px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); overflow: hidden; }
+.m-score-fill { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
 .m-head { display: flex; align-items: center; gap: 6px; }
 .m-url {
 flex: 1; min-width: 0; font: 12px/1.4 var(--mono);
@@ -296,8 +308,10 @@ font-size: 11px; line-height: 1.45; overflow-wrap: anywhere;
 .m-actions { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
 .copy-btn {
 border: 1px solid var(--border); background: var(--surface); border-radius: 6px;
-padding: 3px 8px; font-size: 11px; font-weight: 600; color: var(--fg);
+padding: 5px 10px; min-height: 28px; font-size: 11px; font-weight: 600; color: var(--fg);
 }
+.copy-btn.copy-failed { color: var(--err); border-color: var(--err); }
+.m-resp summary:focus-visible, .m-source-variants summary:focus-visible, .d-resize-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .copy-btn:hover { border-color: var(--accent); color: var(--accent); }
 .copy-btn.copied { color: var(--ok); border-color: var(--ok); }
 .m-resp { margin-top: 8px; }
