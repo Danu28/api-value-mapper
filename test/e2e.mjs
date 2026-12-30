@@ -545,10 +545,21 @@ try {
     })()`);
     return state ? state : null;
   }, 4000);
-  await page.evaluate(`document.getElementById("avm-auto-mark-fields").remove()`);
+  await page.evaluate(`(() => {
+    window.__avmFieldMarkKeys = Array.from(document.querySelectorAll("#avm-auto-mark-fields > *")).map((field) => {
+      const rect = field.getBoundingClientRect();
+      return "translate(" + Math.round(rect.left) + "px, " + Math.round(rect.top) + "px)|" + Math.round(rect.width) + "px";
+    });
+    document.getElementById("avm-auto-mark-fields").remove();
+  })()`);
   await waitFor("temporary form marks cleared", async () => {
-    const count = await page.evaluate(`document.querySelector("#avm-host").shadowRoot.querySelectorAll(".mark").length`);
-    return count <= autoMarked.count ? count : null;
+    const cleared = await page.evaluate(`(() => {
+      const keys = window.__avmFieldMarkKeys || [];
+      const current = Array.from(document.querySelector("#avm-host").shadowRoot.querySelectorAll(".mark"))
+        .map((mark) => mark.style.transform + "|" + mark.style.width);
+      return keys.length && keys.every((key) => !current.includes(key));
+    })()`);
+    return cleared ? true : null;
   }, 4000);
 
   step("Turning page-wide auto marks off");

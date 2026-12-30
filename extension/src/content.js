@@ -764,15 +764,19 @@
 
   function isVisibleElement(el) {
     if (!el || !el.isConnected) return false;
+    let usedCheckVisibility = false;
     try {
       if (typeof el.checkVisibility === "function") {
         if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+        usedCheckVisibility = true;
       }
     } catch {
-      /* ignore */
+      /* fall through to computed-style check */
     }
-    const visibility = getComputedStyle(el).visibility;
-    if (visibility === "hidden" || visibility === "collapse") return false;
+    if (!usedCheckVisibility) {
+      const visibility = getComputedStyle(el).visibility;
+      if (visibility === "hidden" || visibility === "collapse") return false;
+    }
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   }
@@ -1308,19 +1312,36 @@ code, pre { font-family: var(--mono); }
   function runScanItems(items, generation, bestByElement, finish) {
     let index = 0;
     scanInFlight = true;
+    const lastIndexByEl = new Map();
+    for (let i = 0; i < items.length; i++) lastIndexByEl.set(items[i].el, i);
+    const createCompleted = (el) => {
+      if (marks.length >= MAX_MARKS) return;
+      const match = bestByElement.get(el);
+      if (!match) return;
+      bestByElement.delete(el);
+      if (marks.some((mark) => mark.el === el)) return;
+      createMark(el, match);
+    };
+    const finishScan = () => {
+      scanInFlight = false;
+      finish(bestByElement);
+      if (pendingDirtyElements.size && inspectOn && autoMarksOn && !dirtyTimer) scheduleDirtyRescan();
+    };
     const step = () => {
       if (generation !== scanGeneration || !inspectOn || !autoMarksOn) { scanInFlight = false; return; }
       const deadline = performance.now() + 10;
       while (index < items.length && performance.now() < deadline) {
+        const itemIndex = index;
         const item = items[index++];
         const match = findMatchesForElement(item.el, item.text, "annotate").matches[0];
-        if (!match) continue;
-        const previous = bestByElement.get(item.el);
-        if (!previous || isBetterMatch(match, previous)) bestByElement.set(item.el, match);
+        if (match) {
+          const previous = bestByElement.get(item.el);
+          if (!previous || isBetterMatch(match, previous)) bestByElement.set(item.el, match);
+        }
+        if (lastIndexByEl.get(item.el) === itemIndex) createCompleted(item.el);
       }
       if (index < items.length) { scanTimer = setTimeout(step, 0); return; }
-      scanInFlight = false;
-      finish(bestByElement);
+      finishScan();
     };
     step();
   }
@@ -1339,6 +1360,8 @@ code, pre { font-family: var(--mono); }
     if (!captures.length) return;
     metrics.scans++;
 
+    const generation = ++scanGeneration;
+    scanInFlight = true;
     const root = document.body || document.documentElement;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     const visibilityCache = new WeakMap();
@@ -1350,29 +1373,41 @@ code, pre { font-family: var(--mono); }
     registeredElements = new Set();
     let visited = 0;
     let candidates = 0;
-    let node;
-    while ((node = walker.nextNode()) && visited < MAX_VISITED_TEXT_NODES && candidates < MAX_CANDIDATES) {
-      visited++;
-      const el = node.parentElement;
-      if (!el || isSkippedTree(el) || !isVisible(el)) continue;
-      const text = AVM.normalizeText(node.nodeValue);
-      if (!text || text.length > 400) continue;
-      candidates++;
-      items.push({ el, text });
-      if (registeredElements.size < 6000) registeredElements.add(el);
-    }
-
-    const fields = document.querySelectorAll("input, textarea, select");
-    let fieldCount = 0;
-    for (const field of fields) {
-      if (++fieldCount > MAX_FIELDS) break;
-      if (isSkippedTree(field.parentElement) || !isVisible(field)) continue;
-      if (registeredElements.size < 6000) registeredElements.add(field);
-      for (const value of collectElementTexts(field)) items.push({ el: field, text: value });
-    }
-
-    const generation = ++scanGeneration;
-    runScanItems(items, generation, new Map(), createMarksFromBest);
+    let phase = "text";
+    let fields = null;
+    let fieldIndex = 0;
+    const collectStep = () => {
+      if (generation !== scanGeneration) return;
+      if (!inspectOn || !autoMarksOn) { scanInFlight = false; return; }
+      const deadline = performance.now() + 10;
+      while (performance.now() < deadline) {
+        if (phase === "text") {
+          if (visited >= MAX_VISITED_TEXT_NODES || candidates >= MAX_CANDIDATES) { phase = "fields"; continue; }
+          const node = walker.nextNode();
+          if (!node) { phase = "fields"; continue; }
+          visited++;
+          const el = node.parentElement;
+          if (!el || isSkippedTree(el) || !isVisible(el)) continue;
+          const text = AVM.normalizeText(node.nodeValue);
+          if (!text || text.length > 400) continue;
+          candidates++;
+          items.push({ el, text });
+          if (registeredElements.size < 6000) registeredElements.add(el);
+          continue;
+        }
+        if (!fields) fields = document.querySelectorAll("input, textarea, select");
+        if (fieldIndex >= fields.length || fieldIndex >= MAX_FIELDS) {
+          runScanItems(items, generation, new Map(), createMarksFromBest);
+          return;
+        }
+        const field = fields[fieldIndex++];
+        if (isSkippedTree(field.parentElement) || !isVisible(field)) continue;
+        if (registeredElements.size < 6000) registeredElements.add(field);
+        for (const value of collectElementTexts(field)) items.push({ el: field, text: value });
+      }
+      scanTimer = setTimeout(collectStep, 0);
+    };
+    collectStep();
   }
 
   function addSubtreeElements(rootEl, dirty, expandRow) {
@@ -1402,11 +1437,12 @@ code, pre { font-family: var(--mono); }
     const items = [];
     const seen = new Set();
     const push = (el, text) => {
-      if (!el || !text) return;
+      if (!el || !text || items.length >= 5000) return;
       if (!seen.has(el)) { seen.add(el); elementMatchCache.delete(el); contextCache.delete(el); }
       items.push({ el, text });
     };
     for (const el of dirtyEls) {
+      if (items.length >= 5000) break;
       if (!el || el.nodeType !== 1 || !el.isConnected) continue;
       if (el.matches && el.matches("input, textarea, select")) {
         for (const value of collectElementTexts(el)) push(el, value);
@@ -1430,12 +1466,12 @@ code, pre { font-family: var(--mono); }
 
   function rescanDirtyElements() {
     if (!inspectOn || !autoMarksOn) { pendingDirtyElements.clear(); return; }
-    if (scanInFlight || pendingDirtyElements.size > 800) {
-      pendingDirtyElements.clear();
-      scanPage();
+    if (!pendingDirtyElements.size || !captures.length) { pendingDirtyElements.clear(); return; }
+    if (scanInFlight) {
+      // Queue behind the running (chunked) scan; runScanItems also retries on finish.
+      scheduleDirtyRescan();
       return;
     }
-    if (!pendingDirtyElements.size || !captures.length) { pendingDirtyElements.clear(); return; }
     metrics.incrementalScans++;
     const dirty = new Set(pendingDirtyElements);
     pendingDirtyElements.clear();
@@ -1454,6 +1490,10 @@ code, pre { font-family: var(--mono); }
   function scheduleDirtyRescan(delay) {
     if (!inspectOn || !autoMarksOn) return;
     if (dirtyTimer) clearTimeout(dirtyTimer);
+    if (delay == null) {
+      const size = pendingDirtyElements.size;
+      delay = size <= 16 ? 40 : size <= 80 ? 90 : 180;
+    }
     dirtyTimer = setTimeout(() => {
       dirtyTimer = 0;
       rescanDirtyElements();
@@ -1476,7 +1516,7 @@ code, pre { font-family: var(--mono); }
       elementMatchCache.delete(target);
       contextCache.delete(target);
       pendingDirtyElements.add(target);
-      scheduleDirtyRescan(180);
+      scheduleDirtyRescan();
     }
   }
 
@@ -1495,14 +1535,20 @@ code, pre { font-family: var(--mono); }
       return;
     }
     const dirty = new Set();
+    const rootEls = [];
     for (const mutation of mutations) {
       const nodes = [mutation.target];
       if (mutation.type === "childList") nodes.push(...mutation.addedNodes, ...mutation.removedNodes);
       for (const node of nodes) {
         const el = node && node.nodeType === 1 ? node : node && node.parentElement;
-        if (el) addSubtreeElements(el, dirty, true);
+        if (el) rootEls.push(el);
       }
     }
+    const uniqueRoots = Array.from(new Set(rootEls));
+    const roots = uniqueRoots.length <= 400
+      ? uniqueRoots.filter((el, i) => !uniqueRoots.some((other, j) => j !== i && other.contains && other.contains(el)))
+      : uniqueRoots;
+    for (const el of roots) addSubtreeElements(el, dirty, true);
     if (!dirty.size) return;
     contextCache = new WeakMap();
     for (const el of dirty) {
@@ -1510,7 +1556,7 @@ code, pre { font-family: var(--mono); }
       if (registeredElements.size < 12000) registeredElements.add(el);
       if (autoMarksOn) pendingDirtyElements.add(el);
     }
-    if (autoMarksOn) scheduleDirtyRescan(180);
+    if (autoMarksOn) scheduleDirtyRescan();
   }
 
   function startMarkObserver() {
