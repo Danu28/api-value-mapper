@@ -30,7 +30,9 @@
     captures: [],
     responseCount: 0,
     domains: [],
+    urls: [],
     captureDomains: null,
+    captureUrlExclusions: [],
     error: null,
     busy: false,
     domainsBusy: false
@@ -38,6 +40,7 @@
 
   let lastSignature = "";
   let pollTimer = 0;
+  const expandedDomains = new Set();
 
   function displayUrl(url) {
     try {
@@ -115,30 +118,81 @@
         statusMessage = "No active tab found.";
         break;
       case "settings":
-        statusMessage = "Could not save the capture domain setting.";
+        statusMessage = "Could not save the capture filters.";
         break;
     }
     els.status.hidden = !statusMessage;
     els.status.textContent = statusMessage;
 
-    const domains = Array.from(new Set([...state.domains, ...(state.captureDomains || [])])).sort();
-    els.domainsDesc.textContent = state.captureDomains === null
-      ? "All API response domains are included until you choose a domain."
-      : "Only checked API response domains are captured and indexed.";
-    els.domainsAll.disabled = !connected || state.domainsBusy || state.captureDomains === null;
+    const urlsByDomain = new Map();
+    for (const url of state.urls) {
+      if (!urlsByDomain.has(url.domain)) urlsByDomain.set(url.domain, new Set());
+      urlsByDomain.get(url.domain).add(url.pathname);
+    }
+    const domains = Array.from(new Set([
+      ...state.domains,
+      ...(state.captureDomains || []),
+      ...urlsByDomain.keys()
+    ])).sort();
+    const excludedUrls = new Set(state.captureUrlExclusions);
+    els.domainsDesc.textContent = state.captureDomains === null && excludedUrls.size === 0
+      ? "All API response domains and URLs are included until you uncheck one."
+      : "Only checked domains and URL paths are captured and indexed.";
+    els.domainsAll.disabled = !connected || state.domainsBusy || (state.captureDomains === null && excludedUrls.size === 0);
     els.domainsList.replaceChildren();
     els.domainsEmpty.hidden = domains.length > 0;
-    for (const domain of domains) {
-      const label = h("label", "domain-option");
+    domains.forEach((domain, domainIndex) => {
+      const group = h("div", "domain-group");
+      const row = h("div", "domain-row");
       const checkbox = document.createElement("input");
       checkbox.type = "checkbox";
+      checkbox.className = "domain-checkbox";
       checkbox.dataset.domain = domain;
-      checkbox.checked = state.captureDomains === null || state.captureDomains.includes(domain);
+      checkbox.setAttribute("aria-label", "Capture all URLs on " + domain);
+      const domainEnabled = state.captureDomains === null || state.captureDomains.includes(domain);
+      const paths = Array.from(urlsByDomain.get(domain) || []).sort();
+      const expanded = expandedDomains.has(domain);
+      const urlListId = "domain-url-list-" + domainIndex;
+      checkbox.checked = domainEnabled;
+      checkbox.indeterminate = domainEnabled && paths.some((pathname) => excludedUrls.has(captureUrlKey(domain, pathname)));
       checkbox.disabled = !connected || state.domainsBusy;
       checkbox.addEventListener("change", () => changeDomain(domain, checkbox.checked));
-      label.append(checkbox, h("span", null, domain));
-      els.domainsList.append(label);
-    }
+
+      const toggle = h("button", "domain-toggle");
+      toggle.type = "button";
+      toggle.dataset.domain = domain;
+      toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+      toggle.setAttribute("aria-controls", urlListId);
+      toggle.disabled = !connected || paths.length === 0;
+      toggle.append(h("span", "domain-name", domain), h("span", "domain-chevron", expanded ? "▾" : "▸"));
+      toggle.addEventListener("click", () => {
+        if (expandedDomains.has(domain)) expandedDomains.delete(domain);
+        else expandedDomains.add(domain);
+        render();
+      });
+      row.append(checkbox, toggle);
+      group.append(row);
+
+      if (paths.length) {
+        const urlList = h("div", "url-list");
+        urlList.id = urlListId;
+        urlList.hidden = !expanded;
+        for (const pathname of paths) {
+          const urlLabel = h("label", "url-option");
+          const urlCheckbox = document.createElement("input");
+          urlCheckbox.type = "checkbox";
+          urlCheckbox.dataset.domain = domain;
+          urlCheckbox.dataset.pathname = pathname;
+          urlCheckbox.checked = domainEnabled && !excludedUrls.has(captureUrlKey(domain, pathname));
+          urlCheckbox.disabled = !connected || state.domainsBusy || !domainEnabled;
+          urlCheckbox.addEventListener("change", () => changeUrl(domain, pathname, urlCheckbox.checked));
+          urlLabel.append(urlCheckbox, h("span", null, pathname));
+          urlList.append(urlLabel);
+        }
+        group.append(urlList);
+      }
+      els.domainsList.append(group);
+    });
 
     let totalValues = 0;
     for (const capture of captures) totalValues += capture.valueCount || 0;
@@ -186,7 +240,9 @@
       state.captures = [];
       state.responseCount = 0;
       state.domains = [];
+      state.urls = [];
       state.captureDomains = null;
+      state.captureUrlExclusions = [];
       render();
       return;
     }
@@ -203,7 +259,9 @@
         state.captures = Array.isArray(response.captures) ? response.captures : [];
         state.responseCount = Number.isFinite(response.responseCount) ? response.responseCount : state.captures.length;
         state.domains = Array.isArray(response.domains) ? response.domains : [];
+        state.urls = Array.isArray(response.urls) ? response.urls : [];
         state.captureDomains = Array.isArray(response.captureDomains) ? response.captureDomains : null;
+        state.captureUrlExclusions = Array.isArray(response.captureUrlExclusions) ? response.captureUrlExclusions : [];
       } else {
         state.connected = false;
         state.error = "unreachable";
@@ -212,7 +270,9 @@
         state.pinCount = 0;
         state.captures = [];
         state.domains = [];
+        state.urls = [];
         state.captureDomains = null;
+        state.captureUrlExclusions = [];
       }
     } catch {
       state.connected = false;
@@ -223,7 +283,9 @@
       state.captures = [];
       state.responseCount = 0;
       state.domains = [];
+      state.urls = [];
       state.captureDomains = null;
+      state.captureUrlExclusions = [];
     }
 
     const signature = JSON.stringify([
@@ -237,7 +299,9 @@
       state.busy,
       state.domainsBusy,
       state.domains,
+      state.urls,
       state.captureDomains,
+      state.captureUrlExclusions,
       state.captures.map((c) => [c.id, c.url, c.method, c.status, c.valueCount, c.operationName, c.durationMs, c.time, c.observationCount])
     ]);
     if (force || signature !== lastSignature) {
@@ -274,22 +338,51 @@
     state.busy = false;
     await refresh(true);
   }
-  async function changeDomain(domain, enabled) {
-    if (!state.connected || state.domainsBusy || state.tabId == null) return;
-    const selected = new Set(state.captureDomains === null ? state.domains : state.captureDomains);
-    if (enabled) selected.add(domain);
-    else selected.delete(domain);
-    await saveDomainSelection(Array.from(selected));
+  function captureUrlKey(domain, pathname) {
+    return JSON.stringify([domain, pathname]);
   }
 
-  async function saveDomainSelection(domains) {
+  async function changeDomain(domain, enabled) {
     if (!state.connected || state.domainsBusy || state.tabId == null) return;
-    const selection = domains === null ? null : domains.sort();
+    let selected = state.captureDomains === null ? null : new Set(state.captureDomains);
+    if (state.captureDomains === null && !enabled) selected = new Set(state.domains);
+    if (selected) {
+      if (enabled) selected.add(domain);
+      else selected.delete(domain);
+    }
+    const exclusions = new Set(state.captureUrlExclusions);
+    if (enabled) {
+      for (const key of exclusions) {
+        try {
+          if (JSON.parse(key)[0] === domain) exclusions.delete(key);
+        } catch {
+          exclusions.delete(key);
+        }
+      }
+    }
+    await saveCaptureSelection(selected === null ? null : Array.from(selected), Array.from(exclusions));
+  }
+
+  async function changeUrl(domain, pathname, enabled) {
+    if (!state.connected || state.domainsBusy || state.tabId == null) return;
+    const exclusions = new Set(state.captureUrlExclusions);
+    const key = captureUrlKey(domain, pathname);
+    if (enabled) exclusions.delete(key);
+    else exclusions.add(key);
+    await saveCaptureSelection(state.captureDomains, Array.from(exclusions));
+  }
+
+  async function saveCaptureSelection(domains, exclusions) {
+    if (!state.connected || state.domainsBusy || state.tabId == null) return;
+    const domainSelection = domains === null ? null : Array.from(new Set(domains)).sort();
+    const urlSelection = Array.from(new Set(exclusions)).sort();
     state.domainsBusy = true;
     render();
     try {
-      if (selection === null) await chrome.storage.local.remove("avm:captureDomains");
-      else await chrome.storage.local.set({ "avm:captureDomains": selection });
+      if (domainSelection === null) await chrome.storage.local.remove("avm:captureDomains");
+      else await chrome.storage.local.set({ "avm:captureDomains": domainSelection });
+      if (urlSelection.length) await chrome.storage.local.set({ "avm:captureUrlExclusions": urlSelection });
+      else await chrome.storage.local.remove("avm:captureUrlExclusions");
     } catch {
       state.error = "settings";
       state.domainsBusy = false;
@@ -297,9 +390,11 @@
       return;
     }
 
-    state.captureDomains = selection;
+    state.captureDomains = domainSelection;
+    state.captureUrlExclusions = urlSelection;
     try {
-      await chrome.tabs.sendMessage(state.tabId, { type: "avm:domains", domains: selection });
+      await chrome.tabs.sendMessage(state.tabId, { type: "avm:domains", domains: domainSelection });
+      await chrome.tabs.sendMessage(state.tabId, { type: "avm:url-exclusions", exclusions: urlSelection });
     } catch {
       state.error = "unreachable";
       state.connected = false;
@@ -309,7 +404,7 @@
   }
 
   async function resetDomainSelection() {
-    await saveDomainSelection(null);
+    await saveCaptureSelection(null, []);
   }
 
   async function clearScoped() {

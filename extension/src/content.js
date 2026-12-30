@@ -100,9 +100,12 @@
   let elementMatchCache = new WeakMap();
   const recordContextCache = new Map();
   const CAPTURE_DOMAINS_KEY = "avm:captureDomains";
+  const CAPTURE_URL_EXCLUSIONS_KEY = "avm:captureUrlExclusions";
   const observedDomains = new Set();
+  const observedUrls = new Map();
   const pendingCaptures = [];
   let captureDomains = null;
+  let captureUrlExclusions = new Set();
   let captureSettingsReady = false;
   let captureSettingsRevision = 0;
 
@@ -167,15 +170,19 @@
     }
     if (json === null || typeof json !== "object") return;
 
-    let domain;
+    let parsedUrl;
     try {
-      domain = new URL(url).hostname.toLowerCase();
+      parsedUrl = new URL(url);
     } catch {
       return;
     }
+    const domain = parsedUrl.hostname.toLowerCase();
+    const pathname = parsedUrl.pathname;
     if (!domain) return;
     observedDomains.add(domain);
-    if (captureDomains && !captureDomains.has(domain)) return;
+    if (!observedUrls.has(domain)) observedUrls.set(domain, new Set());
+    observedUrls.get(domain).add(pathname);
+    if (!isCaptureAllowed(domain, pathname)) return;
 
     const method = String(raw.method || "GET").toUpperCase();
     const requestKey = raw.requestIdentityComplete === true
@@ -222,6 +229,7 @@
         method,
         url,
         domain,
+        pathname,
         status: Number(raw.status) || 0,
         statusText: typeof raw.statusText === "string" ? raw.statusText : "",
         time,
@@ -281,47 +289,48 @@
     return new Set(value.filter((domain) => typeof domain === "string" && domain).map((domain) => domain.toLowerCase()));
   }
 
-  function applyCaptureDomains(value) {
-    const next = normalizeCaptureDomains(value);
-    const same = captureDomains === null
-      ? next === null
-      : next !== null && captureDomains.size === next.size && Array.from(captureDomains).every((domain) => next.has(domain));
-    if (same) return;
-    captureDomains = next;
+  function captureUrlKey(domain, pathname) {
+    return JSON.stringify([domain, pathname]);
+  }
 
+  function normalizeCaptureUrlExclusions(value) {
+    return new Set(Array.isArray(value) ? value.filter((key) => typeof key === "string") : []);
+  }
+
+  function isCaptureAllowed(domain, pathname) {
+    return (!captureDomains || captureDomains.has(domain)) && !captureUrlExclusions.has(captureUrlKey(domain, pathname));
+  }
+
+  function pruneFilteredCaptures() {
     let removedPins = false;
-    if (captureDomains) {
-      for (const [key, pin] of pins) {
-        let domain = "";
-        try {
-          domain = new URL(pin.url).hostname.toLowerCase();
-        } catch {
-          /* discard pins without a valid source URL while filtering */
-        }
-        if (!captureDomains.has(domain)) {
-          pins.delete(key);
-          removedPins = true;
-        }
+    for (const [key, pin] of pins) {
+      let allowed = false;
+      try {
+        const parsed = new URL(pin.url);
+        allowed = isCaptureAllowed(parsed.hostname.toLowerCase(), parsed.pathname);
+      } catch {
+        /* discard pins without a valid source URL while filtering */
+      }
+      if (!allowed) {
+        pins.delete(key);
+        removedPins = true;
       }
     }
     if (removedPins) saveSession();
 
-    let removedCaptures = false;
-    if (captureDomains) {
-      const retained = captures.filter((capture) => captureDomains.has(capture.domain));
-      removedCaptures = retained.length !== captures.length;
-      if (removedCaptures) {
-        captures.splice(0, captures.length, ...retained);
-        captureById.clear();
-        captureByRequestKey.clear();
-        for (const capture of captures) {
-          captureById.set(capture.id, capture);
-          if (capture.requestKey) captureByRequestKey.set(capture.requestKey, capture);
-        }
-        recordContextCache.clear();
-        searchIndex = null;
-        searchDirty = true;
+    const retained = captures.filter((capture) => isCaptureAllowed(capture.domain, capture.pathname));
+    const removedCaptures = retained.length !== captures.length;
+    if (removedCaptures) {
+      captures.splice(0, captures.length, ...retained);
+      captureById.clear();
+      captureByRequestKey.clear();
+      for (const capture of captures) {
+        captureById.set(capture.id, capture);
+        if (capture.requestKey) captureByRequestKey.set(capture.requestKey, capture);
       }
+      recordContextCache.clear();
+      searchIndex = null;
+      searchDirty = true;
     }
     if (!removedCaptures && !removedPins) return;
 
@@ -335,17 +344,39 @@
     if (removedPins && inspectOn) updateBanner();
   }
 
+  function applyCaptureDomains(value) {
+    const next = normalizeCaptureDomains(value);
+    const same = captureDomains === null
+      ? next === null
+      : next !== null && captureDomains.size === next.size && Array.from(captureDomains).every((domain) => next.has(domain));
+    if (same) return;
+    captureDomains = next;
+    pruneFilteredCaptures();
+  }
+
+  function applyCaptureUrlExclusions(value) {
+    const next = normalizeCaptureUrlExclusions(value);
+    if (captureUrlExclusions.size === next.size && Array.from(captureUrlExclusions).every((key) => next.has(key))) return;
+    captureUrlExclusions = next;
+    pruneFilteredCaptures();
+  }
+
   function loadCaptureSettings() {
     chrome.storage.onChanged.addListener((changes, areaName) => {
-      if (areaName !== "local" || !Object.prototype.hasOwnProperty.call(changes, CAPTURE_DOMAINS_KEY)) return;
+      if (areaName !== "local") return;
+      const domainsChanged = Object.prototype.hasOwnProperty.call(changes, CAPTURE_DOMAINS_KEY);
+      const urlsChanged = Object.prototype.hasOwnProperty.call(changes, CAPTURE_URL_EXCLUSIONS_KEY);
+      if (!domainsChanged && !urlsChanged) return;
       captureSettingsRevision++;
-      applyCaptureDomains(changes[CAPTURE_DOMAINS_KEY].newValue);
+      if (domainsChanged) applyCaptureDomains(changes[CAPTURE_DOMAINS_KEY].newValue);
+      if (urlsChanged) applyCaptureUrlExclusions(changes[CAPTURE_URL_EXCLUSIONS_KEY].newValue);
     });
 
     const revision = captureSettingsRevision;
-    chrome.storage.local.get(CAPTURE_DOMAINS_KEY, (items) => {
+    chrome.storage.local.get([CAPTURE_DOMAINS_KEY, CAPTURE_URL_EXCLUSIONS_KEY], (items) => {
       if (captureSettingsRevision === revision && !chrome.runtime.lastError) {
         captureDomains = normalizeCaptureDomains(items[CAPTURE_DOMAINS_KEY]);
+        captureUrlExclusions = normalizeCaptureUrlExclusions(items[CAPTURE_URL_EXCLUSIONS_KEY]);
       }
       captureSettingsReady = true;
       for (const raw of pendingCaptures.splice(0)) ingestCaptureNow(raw);
@@ -2372,8 +2403,26 @@ code, pre { font-family: var(--mono); }
 
       mockRules: mockRules.map((r) => ({ url: r.url, path: r.path, value: r.value, token: r.token })),
       pins: Array.from(pins.values()),
-      domains: Array.from(new Set([...observedDomains, ...(captureDomains || [])])).sort(),
+      domains: Array.from(new Set([
+        ...observedDomains,
+        ...(captureDomains || []),
+        ...Array.from(captureUrlExclusions, (key) => {
+          try { return JSON.parse(key)[0]; } catch { return ""; }
+        }).filter(Boolean)
+      ])).sort(),
+      urls: Array.from(new Set([
+        ...Array.from(observedUrls, ([domain, paths]) => Array.from(paths, (pathname) => captureUrlKey(domain, pathname))).flat(),
+        ...captureUrlExclusions
+      ])).map((key) => {
+        try {
+          const [domain, pathname] = JSON.parse(key);
+          return { domain, pathname };
+        } catch {
+          return null;
+        }
+      }).filter(Boolean).sort((a, b) => a.domain.localeCompare(b.domain) || a.pathname.localeCompare(b.pathname)),
       captureDomains: captureDomains === null ? null : Array.from(captureDomains).sort(),
+      captureUrlExclusions: Array.from(captureUrlExclusions).sort(),
       captures: captures.map((capture) => ({
         id: capture.id,
         method: capture.method,
@@ -2400,6 +2449,13 @@ code, pre { font-family: var(--mono); }
           return;
         }
         applyCaptureDomains(message.domains);
+        sendResponse(buildState());
+      } else if (message.type === "avm:url-exclusions") {
+        if (!Array.isArray(message.exclusions)) {
+          sendResponse({ ok: false, error: "Invalid capture URL selection." });
+          return;
+        }
+        applyCaptureUrlExclusions(message.exclusions);
         sendResponse(buildState());
       } else if (message.type === "avm:inspect") {
         if (message.enabled) enableInspect();

@@ -1147,6 +1147,20 @@ try {
   assert.equal(popupInfo.domainChecked, true, "all API domains should be selected initially");
   assert.match(popupInfo.profileSummary, /2 responses observed/);
 
+  step("Expanding and collapsing domain URL lists");
+  const domainToggle = `document.querySelector('.domain-toggle[data-domain="${popupInfo.domain}"]')`;
+  assert.equal(await popup.evaluate(`${domainToggle}?.getAttribute("aria-expanded")`), "false", "domain URL list should start collapsed");
+  const domainTogglePoint = await centerOf(popup, domainToggle);
+  await clickAt(popup, domainTogglePoint.x, domainTogglePoint.y);
+  await waitFor("domain URL list expanded", async () => {
+    return popup.evaluate(`${domainToggle}?.getAttribute("aria-expanded") === "true" && !${domainToggle}?.closest(".domain-group").querySelector(".url-list")?.hidden`);
+  }, 4000);
+  const collapsePoint = await centerOf(popup, domainToggle);
+  await clickAt(popup, collapsePoint.x, collapsePoint.y);
+  await waitFor("domain URL list collapsed", async () => {
+    return popup.evaluate(`${domainToggle}?.getAttribute("aria-expanded") === "false" && !!${domainToggle}?.closest(".domain-group").querySelector(".url-list")?.hidden`);
+  }, 4000);
+
   step("Filtering captured responses by API domain");
   const domainCheckbox = `document.querySelector('#domain-list input[data-domain="${popupInfo.domain}"]')`;
   const domainPoint = await centerOf(popup, domainCheckbox);
@@ -1184,6 +1198,51 @@ try {
   await waitFor("all-domain capture restored", async () => {
     const state = await sendToTab({ type: "avm:state" });
     return state.captureDomains === null && state.captures.length === 1 ? state : null;
+  }, 5000);
+
+  step("Filtering captured responses by API URL path");
+  const profileDomainToggle = `document.querySelector('.domain-toggle[data-domain="${popupInfo.domain}"]')`;
+  const profileDomainPoint = await centerOf(popup, profileDomainToggle);
+  await clickAt(popup, profileDomainPoint.x, profileDomainPoint.y);
+  await waitFor("profile URL list expanded", async () => {
+    return popup.evaluate(`${profileDomainToggle}?.getAttribute("aria-expanded") === "true" && !${profileDomainToggle}?.closest(".domain-group").querySelector(".url-list")?.hidden`);
+  }, 4000);
+  const profileUrlCheckbox = `document.querySelector('#domain-list input[data-domain="${popupInfo.domain}"][data-pathname="/api/profile"]')`;
+  await waitFor("profile URL checkbox shown", async () => popup.evaluate(`${profileUrlCheckbox}?.checked === true`), 4000);
+  const profileUrlPoint = await centerOf(popup, profileUrlCheckbox);
+  await clickAt(popup, profileUrlPoint.x, profileUrlPoint.y);
+  const profileExcluded = await waitFor("profile URL excluded", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.captureUrlExclusions.includes(JSON.stringify([popupInfo.domain, "/api/profile"])) ? state : null;
+  }, 5000);
+  assert.equal(profileExcluded.captures.length, 0, "excluding a URL path should remove its current capture");
+  await waitFor("domain checkbox shows a mixed state", async () => {
+    return popup.evaluate(`document.querySelector('#domain-list input[data-domain="${popupInfo.domain}"]')?.indeterminate === true`);
+  }, 4000);
+  await page.evaluate(`fetch("/api/profile?from=url-filter").then((response) => response.json())`);
+  await sleep(350);
+  assert.equal((await sendToTab({ type: "avm:state" })).captures.length, 0, "query variants of an excluded path should remain excluded");
+  await page.evaluate(`fetch("/api/orders?status=all").then((response) => response.json())`);
+  await waitFor("other URL path remains enabled", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.captures.some((capture) => new URL(capture.url).pathname === "/api/orders") ? state : null;
+  }, 5000);
+  const profileReenablePoint = await centerOf(popup, profileUrlCheckbox);
+  await clickAt(popup, profileReenablePoint.x, profileReenablePoint.y);
+  await waitFor("profile URL re-enabled", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return !state.captureUrlExclusions.includes(JSON.stringify([popupInfo.domain, "/api/profile"])) ? state : null;
+  }, 5000);
+  await page.evaluate(`fetch("/api/profile?from=url-filter-enabled").then((response) => response.json())`);
+  await waitFor("query variant captured after URL re-enable", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.captures.some((capture) => new URL(capture.url).pathname === "/api/profile") ? state : null;
+  }, 5000);
+  const resetFiltersPoint = await centerOf(popup, `document.getElementById("domains-all")`);
+  await clickAt(popup, resetFiltersPoint.x, resetFiltersPoint.y);
+  await waitFor("domain and URL filters reset", async () => {
+    const state = await sendToTab({ type: "avm:state" });
+    return state.captureDomains === null && state.captureUrlExclusions.length === 0 ? state : null;
   }, 5000);
 
   step("Toggling inspect ON from the popup");
